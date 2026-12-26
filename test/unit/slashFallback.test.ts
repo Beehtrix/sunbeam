@@ -158,6 +158,11 @@ suite('Prompt Library: slash-command fallback (#223)', () => {
     );
   });
 
+  test('GitHub prompts never answer: they need an issue or pull request (#154 review)', () => {
+    for (const command of ['/work-on-issue', '/work-on-pull-request', '/review-pull-request'])
+      assert.equal(fallbackPrompt(lib(), [], command), undefined, command);
+  });
+
   test('parameters: filled where the body uses them, else appended', () => {
     const body = 'Debug:\n\n{{parameters}}\n\nThen fix it.';
     const used = usedVariables(body);
