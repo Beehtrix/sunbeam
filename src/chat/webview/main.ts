@@ -702,8 +702,9 @@ function applyCardVisibility(fresh: ReadonlySet<string> = new Set()): void {
       el.hidden = !shown && !revealedWalkthroughs.has(el.dataset['id'] ?? '');
     }
   }
-  const cards = [...elements].map(([id, el]) => ({ id, kind: el.dataset['kind'] ?? '' }));
-  for (const id of cardsToCollapse(cards, shownAgain, fresh)) {
+  // Almost every update (streaming every 30 ms) turns nothing back on: skip the scan.
+  if (shownAgain.size === 0) return;
+  for (const id of cardsToCollapse(rows.values(), shownAgain, fresh)) {
     const el = elements.get(id);
     if (!el) continue;
     ctx.open.set(`${id}/${el.dataset['kind'] ?? ''}`, false);

@@ -886,6 +886,11 @@ update as the setting flip; #122 decided that cards arriving later keep their ow
   card of a kind turned back on collapses, as before. Setting changes reach the chat as updates, not snapshots.
 - **Gate (2026-12-26):** `npm run check:full` passed: 997 unit tests, 278 integration tests, the packaging gate and
   the VSIX smoke test.
+- **Review (committee: Claude, Antigravity, Codex):** one P3, fixed. `applyCardVisibility` built a list of every
+  card on each update, also while a turn streams; it now returns early when no kind was turned back on, and passes
+  `rows.values()` instead of a copy of `elements`. Claude noted that no test checks that `main.ts` passes the fresh
+  ids (only `cardsToCollapse` is unit tested); left as is, since the timing is hard to reproduce in an integration
+  test.
 
 ## #154 — GitHub Pull Requests extension: Sunbeam actions on issues and pull requests ✅
 
