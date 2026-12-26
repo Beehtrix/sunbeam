@@ -64,6 +64,7 @@ import {
 } from './promptHistory';
 import { copyText, MARKDOWN_CHANGED } from './markdown';
 import { renderItem, statusPill, type RenderContext } from './render';
+import { cardsToCollapse } from './cardVisibility';
 import { BOTTOM_SLOP, distanceFromBottom, followingHides, ScrollPin } from './scrollPin';
 import {
   foldedIds,
@@ -462,7 +463,9 @@ function renderBanner(hd: ChatView['header']): void {
 
 // ---------------- items ----------------
 
-function upsertItems(items: ChatItem[]): void {
+/** Renders the items; returns the ids rendered for the first time (#124). */
+function upsertItems(items: ChatItem[]): Set<string> {
+  const fresh = new Set<string>();
   for (const item of items) {
     rows.set(
       item.id,
@@ -482,10 +485,11 @@ function upsertItems(items: ChatItem[]): void {
     if (old) {
       resizes.unobserve(old);
       old.replaceWith(el);
-    }
+    } else fresh.add(item.id);
     elements.set(item.id, el);
     resizes.observe(el);
   }
+  return fresh;
 }
 
 /**
@@ -683,22 +687,28 @@ const cardsShown = new Map<'walkthrough' | 'plan', boolean>();
 
 /**
  * Shown or hidden walkthroughs (#120) and plan cards (#122), over the whole history; hidden ones leave no
- * placeholder. Turned back on, the cards already there show collapsed (#122); later ones follow their own rule.
+ * placeholder. Turned back on, the cards already there show collapsed (#122); later ones follow their own rule, also
+ * those first rendered in the same update, `fresh` (#124).
  */
-function applyCardVisibility(): void {
+function applyCardVisibility(fresh: ReadonlySet<string> = new Set()): void {
+  const shownAgain = new Set<string>();
   for (const kind of ['walkthrough', 'plan'] as const) {
     const shown = !cardHidden(kind);
-    const shownAgain = shown && cardsShown.get(kind) === false;
+    if (shown && cardsShown.get(kind) === false) shownAgain.add(kind);
     if (kind === 'walkthrough' && cardsShown.get(kind) !== shown) revealedWalkthroughs.clear();
     cardsShown.set(kind, shown);
     for (const el of elements.values()) {
       if (el.dataset['kind'] !== kind) continue;
       el.hidden = !shown && !revealedWalkthroughs.has(el.dataset['id'] ?? '');
-      if (!shownAgain) continue;
-      ctx.open.set(`${el.dataset['id'] ?? ''}/${kind}`, false);
-      const details = el.querySelector<HTMLDetailsElement>(':scope > .card > details');
-      if (details) details.open = false;
     }
+  }
+  const cards = [...elements].map(([id, el]) => ({ id, kind: el.dataset['kind'] ?? '' }));
+  for (const id of cardsToCollapse(cards, shownAgain, fresh)) {
+    const el = elements.get(id);
+    if (!el) continue;
+    ctx.open.set(`${id}/${el.dataset['kind'] ?? ''}`, false);
+    const details = el.querySelector<HTMLDetailsElement>(':scope > .card > details');
+    if (details) details.open = false;
   }
 }
 
@@ -2413,17 +2423,18 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       list.scrollTop = list.scrollHeight;
       reportRendered();
       return;
-    case 'update':
+    case 'update': {
       view = msg.view;
-      upsertItems(msg.items);
+      const fresh = upsertItems(msg.items);
       applyOrder(msg.order ?? order);
       applyToolVisibility();
-      applyCardVisibility();
+      applyCardVisibility(fresh);
       renderHeader(msg.view);
       renderComposer(msg.view);
       followBottom();
       reportRendered();
       return;
+    }
     case 'attachments':
       attachments = msg.attachments;
       renderChips();

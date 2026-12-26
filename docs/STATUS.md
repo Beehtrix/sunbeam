@@ -873,6 +873,20 @@ not an error.
   `disabledForeground` are all registered in 1.106.
 - Follow-up: the "seen" timestamp was missing from the §5 data model → resolved in phase 2 (#16).
 
+## #124 — Chat: a card arriving with the re-show of its kind keeps its default open state ✅
+
+Branch: `fix/124-card-default-open`. Follow-up from the #122 review (PR #123). When walkthroughs or plans were
+turned back on, `applyCardVisibility` collapsed every card of that kind, including one first rendered in the same
+update as the setting flip; #122 decided that cards arriving later keep their own rule.
+
+- **Fix (`src/chat/webview/main.ts`):** `upsertItems` returns the ids it renders for the first time, and an `update`
+  passes them to `applyCardVisibility`, which collapses only the other cards. The choice moved into the pure
+  `cardsToCollapse` (`src/chat/webview/cardVisibility.ts`), unit tested in `test/unit/cardVisibility.test.ts`.
+- **Snapshot (implementation choice):** a snapshot re-renders the whole history, so it passes no fresh ids and every
+  card of a kind turned back on collapses, as before. Setting changes reach the chat as updates, not snapshots.
+- **Gate (2026-12-26):** `npm run check:full` passed: 997 unit tests, 278 integration tests, the packaging gate and
+  the VSIX smoke test.
+
 ## #154 — GitHub Pull Requests extension: Sunbeam actions on issues and pull requests ✅
 
 Branch: `feat/154-github-pr-actions`. Decisions by the user on 2026-12-26, recorded on #154: all four actions ship;
