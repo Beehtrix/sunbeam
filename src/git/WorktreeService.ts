@@ -59,6 +59,9 @@ interface WorktreeApi {
   deleteWorktree?(path: string, options?: { force?: boolean }): Promise<void>;
 }
 
+/** #154: Sunbeam's own refs (a pull request's fetched head), deleted once a worktree started from them. */
+const SCRATCH_REFS = 'refs/sunbeam/';
+
 /** #154: how long one `git fetch` of a pull request's base or head may take. */
 const FETCH_TIMEOUT_MS = 5 * 60_000;
 
@@ -151,9 +154,10 @@ export class WorktreeService {
 
   /**
    * `git fetch <remote> <refspec>` (#154). Through the Git extension first: its askpass signs in with the user's
-   * VS Code GitHub account, which the git CLI here cannot (`GIT_TERMINAL_PROMPT=0`, no askpass). The CLI is the
-   * fallback (the repository is not open in Source Control, or the extension's fetch failed); a sign-in failure
-   * there says how to give git credentials.
+   * VS Code GitHub account, which the git CLI here cannot (`GIT_TERMINAL_PROMPT=0`, no askpass). The CLI runs only
+   * when the extension cannot fetch at all (the repository is not open in Source Control): retrying a failed
+   * extension fetch would hide its error behind the CLI's sign-in failure (#154 review). A CLI sign-in failure says
+   * how to give git credentials.
    */
   private async fetch(
     cli: GitCli,
@@ -162,21 +166,23 @@ export class WorktreeService {
   ): Promise<void> {
     this.logger.info(`Fetching ${f.refspec} from ${f.remote}`);
     const repo = await this.git.repository(repoRoot).catch(() => undefined);
-    if (repo) {
+    if (typeof repo?.fetch === 'function') {
       try {
         await repo.fetch({ remote: f.remote, ref: f.refspec });
         return;
       } catch (err) {
-        this.logger.warn(
-          `Fetching ${f.refspec} from ${f.remote} through the Git extension failed (${errorMessage(err)}); trying the git CLI`,
-        );
+        // The Git extension's GitError has a generic message; git's own words are in `stderr`.
+        const stderr = (err as { stderr?: unknown } | undefined)?.stderr;
+        const detail =
+          typeof stderr === 'string' && stderr.trim() ? stderr.trim() : errorMessage(err);
+        throw new Error(fetchFailure(f.remote, detail, 'extension'), { cause: err });
       }
     }
     try {
       // A first fetch of a large repository can take minutes.
       await cli.run(repoRoot, ['fetch', '--no-tags', '--', f.remote, f.refspec], FETCH_TIMEOUT_MS);
     } catch (err) {
-      throw new Error(fetchFailure(f.remote, errorMessage(err)), { cause: err });
+      throw new Error(fetchFailure(f.remote, errorMessage(err), 'cli'), { cause: err });
     }
   }
 
@@ -196,7 +202,8 @@ export class WorktreeService {
    * VS Code 1.106 does not open repositories outside the workspace through the API).
    *
    * With `fetches` (#154: a pull request), those are fetched first (`source` is then a ref they wrote);
-   * `upstream` becomes the new branch's upstream, so its commits can be pushed to the pull request.
+   * `upstream` becomes the new branch's upstream, so its commits can be pushed to the pull request; without it, the
+   * branch has none. Other worktrees keep git's own upstream rules.
    */
   async create(options: {
     repoRoot: string;
@@ -209,29 +216,30 @@ export class WorktreeService {
     const cli = await this.cli();
     const { repoRoot, branch, source } = options;
     const target = path.resolve(options.path);
+    const pullRequest = options.fetches !== undefined || options.upstream !== undefined;
     if (await exists(target)) throw new Error(`${target} already exists.`);
     if (await this.branchExists(repoRoot, branch))
       throw new Error(`A branch named "${branch}" already exists.`);
-    for (const f of options.fetches ?? []) await this.fetch(cli, repoRoot, f);
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    const repo = (await this.git.repository(repoRoot)) as (Repository & WorktreeApi) | undefined;
-    if (typeof repo?.createWorktree === 'function') {
-      this.logger.info(`Creating worktree ${target} (${branch} from ${source}) via the Git API`);
-      await repo.createWorktree({ path: target, commitish: source, branch });
-    } else {
-      this.logger.info(`Creating worktree ${target} (${branch} from ${source}) via the git CLI`);
-      await cli.run(repoRoot, ['worktree', 'add', '-b', branch, target, source]);
+    try {
+      for (const f of options.fetches ?? []) await this.fetch(cli, repoRoot, f);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      const repo = (await this.git.repository(repoRoot)) as (Repository & WorktreeApi) | undefined;
+      if (typeof repo?.createWorktree === 'function') {
+        this.logger.info(`Creating worktree ${target} (${branch} from ${source}) via the Git API`);
+        await repo.createWorktree({ path: target, commitish: source, branch });
+      } else {
+        this.logger.info(`Creating worktree ${target} (${branch} from ${source}) via the git CLI`);
+        // --no-track: a remote-tracking start point would become the upstream (`branch.autoSetupMerge`).
+        const track = pullRequest ? ['--no-track'] : [];
+        await cli.run(repoRoot, ['worktree', 'add', ...track, '-b', branch, target, source]);
+      }
+    } finally {
+      // #154 review: a pull request's head fetched into Sunbeam's own namespace is only the start point.
+      if (source.startsWith(SCRATCH_REFS))
+        await cli.run(repoRoot, ['update-ref', '-d', source]).catch(() => '');
     }
     const startCommit = (await cli.run(target, ['rev-parse', 'HEAD'])).trim();
-    if (options.upstream) {
-      try {
-        await cli.run(target, ['branch', `--set-upstream-to=${options.upstream}`, branch]);
-      } catch (err) {
-        this.logger.warn(
-          `Setting the upstream of ${branch} to ${options.upstream} failed: ${errorMessage(err)}`,
-        );
-      }
-    }
+    if (pullRequest) await this.setUpstream(cli, target, branch, options.upstream);
     try {
       await this.git.repository(target);
     } catch (err) {
@@ -240,6 +248,28 @@ export class WorktreeService {
       );
     }
     return { path: await realpath(target), branch, repoRoot, startCommit };
+  }
+
+  /**
+   * The new branch's upstream: `upstream`, or none (#154 review). The Git API's `createWorktree` cannot pass
+   * `--no-track`, so an upstream git set from a remote-tracking start point (`branch.autoSetupMerge`) is removed:
+   * one for a branch that does not exist on the remote would make Sync push a new branch there.
+   */
+  private async setUpstream(
+    cli: GitCli,
+    target: string,
+    branch: string,
+    upstream: string | undefined,
+  ): Promise<void> {
+    try {
+      if (upstream) await cli.run(target, ['branch', `--set-upstream-to=${upstream}`, branch]);
+      else if (await cli.succeeds(target, ['rev-parse', '--verify', '-q', `${branch}@{upstream}`]))
+        await cli.run(target, ['branch', '--unset-upstream', branch]);
+    } catch (err) {
+      this.logger.warn(
+        `Setting the upstream of ${branch} to ${upstream ?? 'none'} failed: ${errorMessage(err)}`,
+      );
+    }
   }
 
   /** Main repository of a recorded worktree: the record's, else derived from the worktree's common git dir. */

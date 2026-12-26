@@ -160,7 +160,10 @@ suite('GitHub Pull Requests actions (integration, #154)', function () {
     assert.equal(r.fields.branch.value, 'fix/it');
     assert.equal(r.fields.title.value, 'Review #7: Fix it');
     assert.ok(r.fields.prompt.value.includes(FINDING_FORMAT_INTRO), 'a review turn');
-    assert.ok(r.fields.prompt.value.includes('`origin/main`'), 'base filled');
+    assert.ok(
+      r.fields.prompt.value.includes('`refs/remotes/origin/main`'),
+      'base filled, a full ref',
+    );
     await cancelForm();
 
     // An open form is replaced only after the user agrees.
@@ -234,13 +237,13 @@ suite('GitHub Pull Requests actions (integration, #154)', function () {
     const tracked = await api.worktrees.create({
       repoRoot: repo,
       branch: 'fix/it',
-      source: 'local/fix/it',
+      source: 'refs/remotes/local/fix/it',
       path: path.join(base, 'wts', 'tracked'),
       fetches: [
         { remote: 'local', refspec: '+refs/heads/main:refs/remotes/local/main' },
         { remote: 'local', refspec: '+refs/heads/fix/it:refs/remotes/local/fix/it' },
       ],
-      upstream: 'local/fix/it',
+      upstream: 'refs/remotes/local/fix/it',
     });
     assert.equal(tracked.startCommit, fixTip);
     assert.equal(git(tracked.path, 'rev-parse', '--abbrev-ref', '@{upstream}'), 'local/fix/it');
@@ -248,15 +251,18 @@ suite('GitHub Pull Requests actions (integration, #154)', function () {
     const fork = await api.worktrees.create({
       repoRoot: repo,
       branch: 'pr-7-fix-it',
-      source: 'local/pr/7',
+      source: 'refs/sunbeam/pr/7',
       path: path.join(base, 'wts', 'fork'),
       fetches: [
         { remote: 'local', refspec: '+refs/heads/main:refs/remotes/local/main' },
-        { remote: 'local', refspec: '+refs/pull/7/head:refs/remotes/local/pr/7' },
+        { remote: 'local', refspec: '+refs/pull/7/head:refs/sunbeam/pr/7' },
       ],
     });
     assert.equal(fork.startCommit, pullTip);
     assert.equal(git(fork.path, 'rev-parse', '--abbrev-ref', 'HEAD'), 'pr-7-fix-it');
+    // No upstream: a fork's pull/<N>/head is not a branch to pull from or push to (review). The scratch ref is gone.
+    assert.throws(() => git(fork.path, 'rev-parse', '--abbrev-ref', '@{upstream}'));
+    assert.throws(() => git(repo, 'rev-parse', '--verify', 'refs/sunbeam/pr/7'));
     for (const p of [tracked.path, fork.path]) git(repo, 'worktree', 'remove', '--force', p);
 
     // A fetch that fails names the remote.
@@ -264,9 +270,9 @@ suite('GitHub Pull Requests actions (integration, #154)', function () {
       api.worktrees.create({
         repoRoot: repo,
         branch: 'pr-8',
-        source: 'local/pr/8',
+        source: 'refs/sunbeam/pr/8',
         path: path.join(base, 'wts', 'missing'),
-        fetches: [{ remote: 'local', refspec: '+refs/pull/8/head:refs/remotes/local/pr/8' }],
+        fetches: [{ remote: 'local', refspec: '+refs/pull/8/head:refs/sunbeam/pr/8' }],
       }),
       /Fetching from local failed/,
     );
@@ -276,16 +282,16 @@ suite('GitHub Pull Requests actions (integration, #154)', function () {
     const created = await api.worktrees.create({
       repoRoot: repo,
       branch: 'rollback/it',
-      source: 'local/fix/it',
+      source: 'refs/remotes/local/fix/it',
       path: path.join(base, 'wts', 'rollback'),
       fetches: [{ remote: 'local', refspec: '+refs/heads/fix/it:refs/remotes/local/fix/it' }],
-      upstream: 'local/fix/it',
+      upstream: 'refs/remotes/local/fix/it',
     });
     await api.worktrees.rollBackNew({
       createdWorktree: created.path,
       createdBranch: created.branch,
       worktreeRepo: created.repoRoot,
-      baseRef: 'local/main',
+      baseRef: 'refs/remotes/local/main',
       startCommit: created.startCommit,
     });
     assert.equal(await api.worktrees.branchExists(repo, 'rollback/it'), false);
@@ -293,7 +299,7 @@ suite('GitHub Pull Requests actions (integration, #154)', function () {
     const kept = await api.worktrees.create({
       repoRoot: repo,
       branch: 'rollback/kept',
-      source: 'local/fix/it',
+      source: 'refs/remotes/local/fix/it',
       path: path.join(base, 'wts', 'kept'),
     });
     commitFile(kept.path, 'c.txt', 'work\n', 'work');
@@ -301,7 +307,7 @@ suite('GitHub Pull Requests actions (integration, #154)', function () {
       createdWorktree: kept.path,
       createdBranch: kept.branch,
       worktreeRepo: kept.repoRoot,
-      baseRef: 'local/main',
+      baseRef: 'refs/remotes/local/main',
       startCommit: kept.startCommit,
     });
     assert.equal(await api.worktrees.branchExists(repo, 'rollback/kept'), true);

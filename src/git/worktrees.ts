@@ -121,7 +121,8 @@ export function parseAheadBehind(output: string): { ahead: number; behind: numbe
 export function parseRemotes(output: string): { name: string; url: string }[] {
   const remotes: { name: string; url: string }[] = [];
   for (const line of output.split(/\r?\n/)) {
-    const m = /^(\S+)\s+(\S+)(?:\s+\((fetch|push)\))?\s*$/.exec(line);
+    // A partial clone's fetch line ends in its filter: `origin <url> (fetch) [blob:none]` (#154 review).
+    const m = /^(\S+)\s+(\S+)(?:\s+\((fetch|push)\)(?:\s+\[[^\]]*\])?)?\s*$/.exec(line);
     if (!m?.[1] || !m[2] || m[3] === 'push') continue;
     if (!remotes.some((r) => r.name === m[1])) remotes.push({ name: m[1], url: m[2] });
   }
@@ -129,13 +130,15 @@ export function parseRemotes(output: string): { name: string; url: string }[] {
 }
 
 /**
- * The error for a failed `git fetch` from `remote` (#154). A sign-in failure gets its likely cause: the git CLI
- * Sunbeam falls back to cannot use VS Code's GitHub sign-in (no askpass, `GIT_TERMINAL_PROMPT=0`).
+ * The error for a failed `git fetch` from `remote` (#154), by the Git extension or the git CLI. A CLI sign-in failure
+ * gets its likely cause: the CLI Sunbeam falls back to cannot use VS Code's GitHub sign-in (no askpass,
+ * `GIT_TERMINAL_PROMPT=0`). The extension's errors are git's own words.
  */
-export function fetchFailure(remote: string, message: string): string {
+export function fetchFailure(remote: string, message: string, via: 'extension' | 'cli'): string {
   const auth =
     /terminal prompts disabled|could not read (username|password)|authentication failed|permission denied \(publickey\)|invalid username or password/i;
-  if (!auth.test(message)) return `Fetching from ${remote} failed: ${message}`;
+  if (via === 'extension' || !auth.test(message))
+    return `Fetching from ${remote} failed: ${message}`;
   const first = message.split(/\r?\n/).find((l) => l.trim()) ?? message;
   return (
     `Fetching from ${remote} needs a sign-in that git could not get on its own (${first.trim()}). ` +

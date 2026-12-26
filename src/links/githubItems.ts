@@ -9,6 +9,7 @@
  * shape that no longer fits gives undefined, never an exception.
  */
 
+import { shortRef } from '../git/mergeBase';
 import { withoutFindingsFormat } from '../prompts/variables';
 
 /** A GitHub repository: `owner/name` on `host`. */
@@ -98,26 +99,38 @@ export function repoOfWebUrl(url: string): GitHubRepo | undefined {
   return m?.[1] && m[2] && m[3] ? repo(m[2], m[3], m[1]) : undefined;
 }
 
+const SCHEME_URL = /^([a-z][a-z0-9+.-]*):\/\/(?:[^@/]+@)?([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?$/i;
+/** `[user@]host:[/]owner/name[.git]`; a one-letter host is a Windows drive (`C:/x/y`), not SCP syntax. */
+const SCP_URL = /^(?:[^@/]+@)?([^:/]{2,}):\/?([^/]+)\/([^/]+?)(?:\.git)?$/i;
+
 /**
- * `owner/name` and host of a git remote URL: `https://github.com/o/n(.git)`, `git@github.com:o/n.git` (also
+ * `owner/name` and host of a git remote URL: `https://github.com/o/n(.git)`, `[git@]github.com:o/n.git` (also
  * `:/o/n`), `ssh://git@github.com:22/o/n.git`. Undefined when the URL has no `owner/name` path.
  */
 export function repoOfRemoteUrl(url: string): GitHubRepo | undefined {
   const trimmed = url.trim().replace(/\/+$/, '');
-  const scp = /^[^@/]+@([^:/]+):\/?([^/]+)\/([^/]+?)(?:\.git)?$/i.exec(trimmed);
-  const full = /^[a-z+]+:\/\/(?:[^@/]+@)?([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?$/i.exec(trimmed);
-  const m = scp ?? full;
-  return m?.[1] && m[2] && m[3] ? repo(m[2], m[3], m[1]) : undefined;
+  const full = SCHEME_URL.exec(trimmed);
+  if (full) return full[2] && full[3] && full[4] ? repo(full[3], full[4], full[2]) : undefined;
+  if (trimmed.includes('://')) return undefined;
+  const scp = SCP_URL.exec(trimmed);
+  return scp?.[1] && scp[2] && scp[3] ? repo(scp[2], scp[3], scp[1]) : undefined;
+}
+
+/** Whether a remote URL goes over SSH (`ssh://`, `git+ssh://`, or SCP syntax), where a host may be an alias. */
+function isSshUrl(url: string): boolean {
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url.trim())?.[1]?.toLowerCase();
+  return scheme === undefined ? SCP_URL.test(url.trim()) : scheme.includes('ssh');
 }
 
 /**
  * How well a remote's host fits the wanted one: 2 the same, 1 unknown on either side or an SSH alias (a host
- * without a dot, from `~/.ssh/config`, e.g. `github-work`), 0 another server (GitLab, GitHub Enterprise…).
+ * without a dot from `~/.ssh/config`, e.g. `github-work`; SSH remotes only, #154 review), 0 another server
+ * (GitLab, GitHub Enterprise, an intranet HTTPS host…).
  */
-function hostFit(remote: string | undefined, wanted: string | undefined): number {
+function hostFit(remote: string | undefined, wanted: string | undefined, ssh: boolean): number {
   if (!remote || !wanted) return 1;
   if (remote === wanted) return 2;
-  return remote.includes('.') ? 0 : 1;
+  return ssh && !remote.includes('.') ? 1 : 0;
 }
 
 function sameName(a: GitHubRepo, b: GitHubRepo): boolean {
@@ -268,7 +281,7 @@ export function remoteFor(
   for (const r of remotes) {
     const of = repoOfRemoteUrl(r.url);
     if (!of || !sameName(of, wanted)) continue;
-    const fit = hostFit(of.host, wanted.host);
+    const fit = hostFit(of.host, wanted.host, isSshUrl(r.url));
     if (!fit) continue;
     const score = fit * 2 + (r.name === 'origin' ? 1 : 0);
     if (!best || score > best.score) best = { name: r.name, score };
@@ -284,26 +297,46 @@ export interface PullRequestCheckout {
   branch: string;
   /** Fetched first, in order (the base branch, then the pull request's head into `startPoint`). */
   fetches: { remote: string; refspec: string }[];
-  /** The new branch's start: the fetched head (a remote-tracking ref). */
+  /** The new branch's start: the fetched head, as a full ref (`refs/remotes/…` or `refs/sunbeam/pr/<N>`). */
   startPoint: string;
-  /** Set as the new branch's upstream (`<remote>/<branch>`), so commits can be pushed to the pull request. */
+  /**
+   * Set as the new branch's upstream (`refs/remotes/<remote>/<branch>`), so commits can be pushed to the pull
+   * request. Undefined: the branch gets no upstream at all (a fork's or deleted head has no branch to track).
+   */
   upstream?: string | undefined;
   /**
    * Where commits go to reach the pull request (with `upstream`): `git push <remote> HEAD:<ref>`. A plain
    * `git push` refuses (`push.default=simple`) when the local branch is named differently.
    */
   push?: { remote: string; ref: string } | undefined;
-  /** The session's base (the pull request's base branch on its remote), e.g. `upstream/main`. */
+  /** The session's base (the pull request's base branch on its remote), e.g. `refs/remotes/upstream/main`. */
   baseRef: string;
+}
+
+/**
+ * Full refs for git (#154 review): `upstream/main` would mean a local branch or tag of that name first, should one
+ * exist. Shown shortened (`shortRef`).
+ */
+function remoteRef(remote: string, branch: string): string {
+  return `refs/remotes/${remote}/${branch}`;
+}
+
+/**
+ * `value` as one shell word for a command Sunbeam writes into a prompt or hint (#154 review): as is when it only has
+ * characters no shell treats specially, else single-quoted. Branch names may contain `$`, `` ` ``, `;`, `|`, `&`…
+ */
+export function shellArg(value: string): string {
+  return /^[A-Za-z0-9._/@:+=,%-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
 /**
  * How to check `pr` out in a repository with `remotes` and `localBranches`. The head branch is tracked when a remote
  * is its repository (a same-repository pull request, or one from a fork the user added as a remote): a new local
  * branch of the same name, or `pr-<N>-<slug>` when that name is taken (the author's own branch). Otherwise
- * `pull/<N>/head` of the base repository is fetched into `refs/remotes/<remote>/pr/<N>` (a named ref, not
- * `FETCH_HEAD`, which an autofetch can move) and goes into a new `pr-<N>-<slug>` branch. Undefined when no remote is
- * the base repository.
+ * `pull/<N>/head` of the base repository is fetched into `refs/sunbeam/pr/<N>` and goes into a new `pr-<N>-<slug>`
+ * branch with no upstream: a named ref, not `FETCH_HEAD` (an autofetch can move it), and outside `refs/remotes/`
+ * (#154 review), where git would make it the branch's upstream (`branch.autoSetupMerge`) and it would overwrite the
+ * tracking ref of a real `pr/<N>` branch. Undefined when no remote is the base repository.
  */
 export function pullRequestCheckout(
   pr: GitHubPullRequest,
@@ -312,20 +345,17 @@ export function pullRequestCheckout(
 ): PullRequestCheckout | undefined {
   const baseRemote = remoteFor(remotes, pr.repo);
   if (!baseRemote) return undefined;
-  const baseRef = `${baseRemote}/${pr.baseRef}`;
-  const baseFetch = {
-    remote: baseRemote,
-    refspec: `+refs/heads/${pr.baseRef}:refs/remotes/${baseRef}`,
-  };
+  const baseRef = remoteRef(baseRemote, pr.baseRef);
+  const baseFetch = { remote: baseRemote, refspec: `+refs/heads/${pr.baseRef}:${baseRef}` };
   const headRemote = pr.head ? remoteFor(remotes, pr.head.repo) : undefined;
   if (pr.head && headRemote) {
-    const upstream = `${headRemote}/${pr.head.ref}`;
+    const upstream = remoteRef(headRemote, pr.head.ref);
     return {
-      label: `Pull request #${pr.number} (${upstream})`,
+      label: `Pull request #${pr.number} (${shortRef(upstream)})`,
       branch: localBranches.includes(pr.head.ref) ? pullRequestBranchName(pr) : pr.head.ref,
       fetches: [
         baseFetch,
-        { remote: headRemote, refspec: `+refs/heads/${pr.head.ref}:refs/remotes/${upstream}` },
+        { remote: headRemote, refspec: `+refs/heads/${pr.head.ref}:${upstream}` },
       ],
       startPoint: upstream,
       upstream,
@@ -333,14 +363,11 @@ export function pullRequestCheckout(
       baseRef,
     };
   }
-  const pulled = `${baseRemote}/pr/${pr.number}`;
+  const pulled = `refs/sunbeam/pr/${pr.number}`;
   return {
     label: `Pull request #${pr.number} (${baseRemote} pull/${pr.number}/head)`,
     branch: pullRequestBranchName(pr),
-    fetches: [
-      baseFetch,
-      { remote: baseRemote, refspec: `+refs/pull/${pr.number}/head:refs/remotes/${pulled}` },
-    ],
+    fetches: [baseFetch, { remote: baseRemote, refspec: `+refs/pull/${pr.number}/head:${pulled}` }],
     startPoint: pulled,
     baseRef,
   };
