@@ -5,7 +5,8 @@
 import path from 'node:path';
 import { type RepoInfo } from '../../git/WorktreeService';
 import { branchNameProblem, defaultBranchName } from '../../git/worktrees';
-import { type PullRequestCheckout } from '../../links/githubItems';
+import { shortRef } from '../../git/mergeBase';
+import { type PullRequestCheckout, shellArg } from '../../links/githubItems';
 import {
   type DesignationHarness,
   harnessDefaultPreset,
@@ -264,6 +265,17 @@ export class NewSessionFormModel {
   private pullRequest(): PullRequestCheckout | undefined {
     const wt = this.prefill?.worktree;
     return wt && this.repo?.root === path.resolve(wt.repoRoot) ? wt.pullRequest : undefined;
+  }
+
+  /**
+   * #154 review: the prefilled pull request prompt, still untouched, while the pull request is no longer what the
+   * session starts on (another folder, isolation or Source). Its text is about that checkout (`git diff <base>...`).
+   */
+  private stalePullRequestPrompt(): boolean {
+    const prefill = this.prefill;
+    if (!prefill?.worktree?.pullRequest || !prefill.prompt || this.prompt !== prefill.prompt)
+      return false;
+    return !(this.worktree() && this.source === PULL_REQUEST_SOURCE && this.pullRequest());
   }
 
   /**
@@ -786,7 +798,9 @@ export class NewSessionFormModel {
         prompt: field('prompt', {
           visible: true,
           value: this.prompt,
-          hint: 'Optional. Leave empty to just create the session.',
+          hint: this.stalePullRequestPrompt()
+            ? '⚠ Written for the pull request checkout, which is no longer the Source. Choose it again or edit the prompt.'
+            : 'Optional. Leave empty to just create the session.',
         }),
       },
     };
@@ -798,9 +812,9 @@ export class NewSessionFormModel {
  * push target (#154 review): a plain `git push` refuses (`push.default=simple`).
  */
 function pullRequestHint(pr: PullRequestCheckout, branch: string): string {
-  const hint = `Fetched on Create. The session's base is ${pr.baseRef}.`;
+  const hint = `Fetched on Create. The session's base is ${shortRef(pr.baseRef)}.`;
   return pr.push && pr.push.ref !== branch
-    ? `${hint} Push to the pull request with git push ${pr.push.remote} HEAD:${pr.push.ref}.`
+    ? `${hint} Push to the pull request with git push ${shellArg(pr.push.remote)} ${shellArg(`HEAD:${pr.push.ref}`)}.`
     : hint;
 }
 

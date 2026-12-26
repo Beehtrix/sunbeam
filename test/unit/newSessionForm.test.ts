@@ -333,13 +333,15 @@ suite('New Session form model (#32)', () => {
         { remote: 'origin', refspec: '+refs/heads/main:refs/remotes/origin/main' },
         { remote: 'origin', refspec: '+refs/heads/fix/it:refs/remotes/origin/fix/it' },
       ],
-      startPoint: 'origin/fix/it',
-      upstream: 'origin/fix/it',
+      startPoint: 'refs/remotes/origin/fix/it',
+      upstream: 'refs/remotes/origin/fix/it',
       push: { remote: 'origin', ref: 'fix/it' },
-      baseRef: 'origin/main',
+      baseRef: 'refs/remotes/origin/main',
     };
+    const prompt = 'Work on pull request #7 (`git diff refs/remotes/origin/main...HEAD`).';
     const m = await model({
       folder: '/repo',
+      prompt,
       worktree: { repoRoot: '/repo', branch: 'fix/it', pullRequest },
     });
     let v = m.view();
@@ -349,20 +351,21 @@ suite('New Session form model (#32)', () => {
       [':pull-request', 'feature', 'main'],
     );
     assert.equal(v.fields.source.choices[0]?.label, 'Pull request #7 (origin/fix/it)');
-    assert.match(v.fields.source.hint ?? '', /origin\/main/);
+    assert.match(v.fields.source.hint ?? '', /base is origin\/main\./, 'shown short (review)');
+    assert.doesNotMatch(v.fields.prompt.hint ?? '', /⚠/);
     assert.doesNotMatch(v.fields.source.hint ?? '', /git push/, 'same name: a plain push works');
     assert.equal(await m.validate(), true);
     assert.deepEqual(m.toPlan().worktree, {
       repoRoot: '/repo',
       branch: 'fix/it',
-      source: 'origin/fix/it',
+      source: 'refs/remotes/origin/fix/it',
       path: '/repo.worktrees/fix-it',
       fetches: pullRequest.fetches,
-      upstream: 'origin/fix/it',
-      baseRef: 'origin/main',
+      upstream: 'refs/remotes/origin/fix/it',
+      baseRef: 'refs/remotes/origin/main',
     });
 
-    // A renamed branch needs an explicit push target (review).
+    // A renamed branch needs an explicit push target (review), shell-quoted.
     await m.change('branch', 'pr-7-fix-it');
     assert.match(m.view().fields.source.hint ?? '', /git push origin HEAD:fix\/it/);
     await m.change('branch', 'fix/it');
@@ -371,7 +374,13 @@ suite('New Session form model (#32)', () => {
     await m.change('source', 'main');
     assert.equal(m.toPlan().worktree?.fetches, undefined);
     assert.equal(m.toPlan().worktree?.source, 'main');
+    // The untouched pull request prompt no longer fits: the prompt field warns (review).
+    assert.match(m.view().fields.prompt.hint ?? '', /^⚠ Written for the pull request checkout/);
+    await m.change('prompt', `${prompt} Edited.`);
+    assert.doesNotMatch(m.view().fields.prompt.hint ?? '', /⚠/, "an edited prompt is the user's");
+    await m.change('prompt', prompt);
     await m.change('source', ':pull-request');
+    assert.doesNotMatch(m.view().fields.prompt.hint ?? '', /⚠/);
 
     // Another folder: the pull request is not offered there; back in its repository it is again.
     await m.change('folder', '/plain');

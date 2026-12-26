@@ -853,7 +853,8 @@ export class SessionsPanel implements vscode.Disposable {
       sessionId = session.id;
     } catch (err) {
       log.error(`Starting ${plan.harnessName} failed: ${errorMessage(err)}`);
-      if (origin.createdWorktree) await this.offerWorktreeRollback(origin);
+      // Only a worktree this attempt created (#154 review): an inherited one belongs to the replaced session.
+      if (plan.worktree && origin.createdWorktree) await this.offerWorktreeRollback(origin);
       // Launch problems offer "Configure command…" (opens the harness setting).
       await showLaunchError(err);
       return undefined;

@@ -18,6 +18,7 @@ import {
   pullRequestCheckout,
   pullRequestFromElement,
   remoteFor,
+  shellArg,
   type GitHubIssue,
   type GitHubRepo,
 } from './githubItems';
@@ -125,12 +126,13 @@ export class GitHubActions implements vscode.Disposable {
     }
     let prompt = await this.firstPrompt(
       review ? GITHUB_PROMPT_IDS.review : GITHUB_PROMPT_IDS.pullRequest,
-      { pullRequest: itemBlock(pr), base: checkout.baseRef },
+      // Shell-quoted (#154 review): the prompts run `git diff {{base}}...HEAD`.
+      { pullRequest: itemBlock(pr), base: shellArg(checkout.baseRef) },
     );
     const push = checkout.push;
     // #154 review: a plain `git push` refuses when the local branch is named differently (push.default=simple).
     if (prompt && !review && push && push.ref !== checkout.branch)
-      prompt += `\n\nTo push to the pull request, use \`git push ${push.remote} HEAD:${push.ref}\`: the local branch \`${checkout.branch}\` has another name.`;
+      prompt += `\n\nTo push to the pull request, use \`git push ${shellArg(push.remote)} ${shellArg(`HEAD:${push.ref}`)}\`: the local branch \`${checkout.branch}\` has another name.`;
     await this.deps.openForm(
       {
         folder: clone.info.root,

@@ -10,6 +10,7 @@ import {
   remoteFor,
   repoOfRemoteUrl,
   repoOfWebUrl,
+  shellArg,
   titleSlug,
   type GitHubPullRequest,
 } from '../../src/links/githubItems';
@@ -212,20 +213,36 @@ suite('GitHub Pull Requests items (#154)', () => {
     ])
       assert.deepEqual(repoOfRemoteUrl(url), gh, url);
     assert.deepEqual(repoOfRemoteUrl('git@github-work:o/n.git'), { ...gh, host: 'github-work' });
+    // SCP-style without a user (review), but not a URL with a scheme or a Windows path.
+    assert.deepEqual(repoOfRemoteUrl('github.com:o/n.git'), gh);
+    assert.equal(repoOfRemoteUrl('C:/o/n'), undefined);
+    assert.equal(repoOfRemoteUrl('C:\\o\\n'), undefined);
+    assert.equal(repoOfRemoteUrl('file:///o/n'), undefined);
     assert.equal(repoOfRemoteUrl('/local/path'), undefined);
   });
 
   test('fetchFailure names the sign-in cause (review)', () => {
     assert.equal(
-      fetchFailure('origin', 'fatal: bad ref'),
+      fetchFailure('origin', 'fatal: bad ref', 'cli'),
       'Fetching from origin failed: fatal: bad ref',
     );
-    const auth = fetchFailure(
-      'origin',
-      "Command failed\nfatal: could not read Username for 'https://github.com': terminal prompts disabled",
-    );
+    const message =
+      "Command failed\nfatal: could not read Username for 'https://github.com': terminal prompts disabled";
+    const auth = fetchFailure('origin', message, 'cli');
     assert.match(auth, /^Fetching from origin needs a sign-in/);
     assert.match(auth, /gh auth setup-git/);
+    // The Git extension asks for credentials itself: its error is reported as is (review).
+    assert.equal(
+      fetchFailure('origin', message, 'extension'),
+      `Fetching from origin failed: ${message}`,
+    );
+  });
+
+  test('shellArg quotes only what a shell would read (review)', () => {
+    assert.equal(shellArg('refs/remotes/origin/fix/it'), 'refs/remotes/origin/fix/it');
+    assert.equal(shellArg('HEAD:feat/x-1.2@v'), 'HEAD:feat/x-1.2@v');
+    assert.equal(shellArg('a$(rm -rf ~)'), "'a$(rm -rf ~)'");
+    assert.equal(shellArg("it's;x"), "'it'\\''s;x'");
   });
 
   test('branch names', () => {
@@ -282,6 +299,13 @@ suite('GitHub Pull Requests items (#154)', () => {
         { name: 'origin', url: 'git@github.com:me/sunbeam.git' },
         { name: 'upstream', url: 'https://github.com/soliscode/sunbeam.git' },
       ]);
+      // A partial clone shows its filter after the direction (review).
+      assert.deepEqual(
+        parseRemotes(
+          'origin\thttps://github.com/o/n.git (fetch) [blob:none]\norigin\thttps://github.com/o/n.git (push)\n',
+        ),
+        [{ name: 'origin', url: 'https://github.com/o/n.git' }],
+      );
       assert.equal(remoteFor(remotes, { owner: 'SolisCode', name: 'Sunbeam' }), 'upstream');
       assert.equal(remoteFor(remotes, { owner: 'other', name: 'sunbeam' }), undefined);
     });
@@ -296,6 +320,15 @@ suite('GitHub Pull Requests items (#154)', () => {
       );
       assert.equal(
         remoteFor([{ name: 'work', url: 'git@github-work:soliscode/sunbeam.git' }], wanted),
+        'work',
+      );
+      // A host without a dot is an SSH alias only in an SSH URL: over HTTPS it is another server (review).
+      assert.equal(
+        remoteFor([{ name: 'origin', url: 'https://intranet/soliscode/sunbeam.git' }], wanted),
+        undefined,
+      );
+      assert.equal(
+        remoteFor([{ name: 'work', url: 'ssh://git@github-work/soliscode/sunbeam.git' }], wanted),
         'work',
       );
       // The same host wins over an alias, even when the alias is origin.
@@ -331,10 +364,10 @@ suite('GitHub Pull Requests items (#154)', () => {
           { remote: 'upstream', refspec: '+refs/heads/main:refs/remotes/upstream/main' },
           { remote: 'origin', refspec: '+refs/heads/fix/it:refs/remotes/origin/fix/it' },
         ],
-        startPoint: 'origin/fix/it',
-        upstream: 'origin/fix/it',
+        startPoint: 'refs/remotes/origin/fix/it',
+        upstream: 'refs/remotes/origin/fix/it',
         push: { remote: 'origin', ref: 'fix/it' },
-        baseRef: 'upstream/main',
+        baseRef: 'refs/remotes/upstream/main',
       });
     });
 
@@ -345,8 +378,8 @@ suite('GitHub Pull Requests items (#154)', () => {
         ['main', 'fix/it'],
       );
       assert.equal(checkout?.branch, 'pr-7-fix-it');
-      assert.equal(checkout.upstream, 'origin/fix/it');
-      assert.equal(checkout.startPoint, 'origin/fix/it');
+      assert.equal(checkout.upstream, 'refs/remotes/origin/fix/it');
+      assert.equal(checkout.startPoint, 'refs/remotes/origin/fix/it');
     });
 
     test('a fork head (or none) is fetched as pull/<N>/head into a named ref, then pr-<N>-<slug>', () => {
@@ -356,12 +389,12 @@ suite('GitHub Pull Requests items (#154)', () => {
       ]) {
         const checkout = pullRequestCheckout(pr(head), remotes);
         assert.equal(checkout?.branch, 'pr-7-fix-it');
-        assert.equal(checkout.startPoint, 'upstream/pr/7');
+        assert.equal(checkout.startPoint, 'refs/sunbeam/pr/7');
         assert.equal(checkout.upstream, undefined);
         assert.equal(checkout.push, undefined);
         assert.deepEqual(checkout.fetches.at(-1), {
           remote: 'upstream',
-          refspec: '+refs/pull/7/head:refs/remotes/upstream/pr/7',
+          refspec: '+refs/pull/7/head:refs/sunbeam/pr/7',
         });
       }
     });
