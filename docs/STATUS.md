@@ -891,6 +891,8 @@ update as the setting flip; #122 decided that cards arriving later keep their ow
   `rows.values()` instead of a copy of `elements`. Claude noted that no test checks that `main.ts` passes the fresh
   ids (only `cardsToCollapse` is unit tested); left as is, since the timing is hard to reproduce in an integration
   test.
+- **Gate after the review (2026-12-26):** `npm run check:full` passed again: 997 unit tests, 278 integration tests,
+  the packaging gate and the VSIX smoke test.
 
 ## #154 — GitHub Pull Requests extension: Sunbeam actions on issues and pull requests ✅
 
