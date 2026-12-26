@@ -899,33 +899,46 @@ remote has it, else `pull/<N>/head`); Review PR opens the prefilled form too.
   repository has a remote (`git remote -v`, HTTPS or SSH) for the issue's or pull request's repository, always as its
   main worktree (a linked one would nest new worktrees under it; review). Hosts are compared (lowercase, no port,
   `ssh.github.com` = `github.com`): a remote on another server (GitLab, GitHub Enterprise) never matches; an SSH alias
-  without a dot (`git@github-work:o/n`) does. A remote on the same host wins, then `origin`. An issue without a clone
-  opens the form on its usual folder without a worktree; a pull request without one shows a message.
+  without a dot (`git@github-work:o/n`) does, in an SSH or SCP URL only (an HTTPS `https://intranet/o/n` is another
+  server; second review). SCP URLs need no user (`github.com:o/n`); Windows paths are not URLs. A partial clone's
+  `git remote -v` line ends in its filter (`(fetch) [blob:none]`) and is read too (second review). A remote on the same
+  host wins, then `origin`. An issue without a clone opens the form on its usual folder without a worktree; a pull
+  request without one shows a message.
 - **New Session form:** `FormPrefill.worktree` preselects New worktree and the branch (not re-derived when the harness
   changes). A pull request is an extra Source choice, "Pull request #N (…)", offered while the folder is its clone;
   its hint names the session's base. On Create, `WorktreeService.create` runs the fetches (the base branch, then the
   head), creates the branch and sets its upstream. The session's `baseRef` is the pull request's base on its remote
-  (e.g. `upstream/main`). A pull request whose head branch name is already a local branch (the author's own) gets
+  as a full ref (`refs/remotes/upstream/main`: `upstream/main` would mean a local branch of that name first, should one
+  exist; review), shown short (`upstream/main`) in the form, the Info view and Clean Up Worktrees. A pull request whose
+  head branch name is already a local branch (the author's own) gets
   `pr-<N>-<slug>`, still tracking the head; a plain `git push` then refuses (`push.default=simple`), so the Source hint
   and the "Work on pull request" prompt name `git push <remote> HEAD:<head>` (review). A fork's head, an unknown head
   or a deleted one (`isRemoteHeadDeleted`, e.g. a merged pull request) is fetched from the base repository as
-  `+refs/pull/<N>/head:refs/remotes/<remote>/pr/<N>`: a named ref, not `FETCH_HEAD`, which an autofetch can move
-  (review). `git fetch --prune` removes it again.
+  `+refs/pull/<N>/head:refs/sunbeam/pr/<N>`: a named ref, not `FETCH_HEAD`, which an autofetch can move (review),
+  deleted once the worktree started from it. It is outside `refs/remotes/` (second review), where git would make it the
+  branch's upstream (`branch.autoSetupMerge`, reproduced) and Sync would push a new `pr/<N>` branch to the base
+  repository. Such a branch has no upstream: `--no-track` on the CLI, and the upstream git set is removed after the Git
+  API's `createWorktree` (which cannot pass `--no-track`). Other worktrees keep git's own upstream rules.
 - **Fetching and sign-in (review):** each fetch runs through the Git extension's `Repository.fetch({ remote, ref })`
   first, so its askpass signs in with the VS Code GitHub account (verified in VS Code 1.151.1: it runs
-  `git fetch <remote> <ref>` with the ref as given). The git CLI (5-minute timeout, `GIT_TERMINAL_PROMPT=0`, no
-  askpass) is the fallback; a sign-in failure there says to give git credentials (a credential helper such as
-  `gh auth setup-git`, or an SSH remote).
+  `git fetch <remote> <ref>` with the ref as given). A failed extension fetch is reported with git's `stderr`, not
+  retried (second review: the CLI's sign-in failure hid the real error). The git CLI (5-minute timeout,
+  `GIT_TERMINAL_PROMPT=0`, no askpass) runs only when the repository is not open in Source Control; a sign-in failure
+  there says to give git credentials (a credential helper such as `gh auth setup-git`, or an SSH remote).
 - **Rollback (review):** when the session does not start and the user removes the new worktree, its branch is deleted
   while it still points at `startCommit`; before, only a branch merged into the base was, which a pull request's branch
-  never is, so a second Create failed on the existing branch.
+  never is, so a second Create failed on the existing branch. Rollback is offered only for a worktree this Create made,
+  never one a replacement inherited (second review).
 - **Prompts:** three required built-ins, "Work on issue", "Work on pull request", "Review pull request" (a review
   turn: `{{findings}}`), with new variables `{{issue}}` / `{{pullRequest}}` (number and title, URL, description up to
   20,000 characters; Sunbeam's findings format quoted in a description is replaced, so it cannot make the first prompt
   a review turn, review). The form shows the prompt filled in: its default body, as the harness is chosen in the form,
   with `{{base}}` the pull request's base, read after `PromptLibrary.ready()` so a repository replacement counts right
-  after activation (review). Prompts using these variables are left out of the composer's `//` list; used
-  elsewhere (slash fallback, Run With…) they explain where to use them.
+  after activation (review). `{{base}}` and the push command's remote and branch are shell-quoted when they hold
+  characters a shell reads (`$`, `` ` ``, `;`…, which branch names may contain; second review). While the prefilled pull
+  request prompt is untouched and the pull request is no longer the Source, the prompt field warns that it was written
+  for that checkout (second review). Prompts using these variables are left out of the composer's `//` list and of the
+  slash-command fallback (second review); Run With… explains where to use them.
 - **Add Issue to Chat:** attaches `#N title` (the issue's URL, with its text) to the chat in use, else the one
   connected session, else a pick, like Add Selection to Chat. Temporary and delegate sessions are never a target
   (read-only chats; review).
@@ -948,6 +961,11 @@ remote has it, else `pull/<N>/head`); Review PR opens the prefilled form too.
   request branch (kept once committed on), the named `pr/<N>` ref, a session in a linked worktree, and a delegate chat
   in use (checked to fail without the fix). `npm run check:full` then passed: 992 unit tests, 278 integration tests, the
   packaging gate and the VSIX smoke test.
+- **Second review committee (2026-12-26):** the same three reviewers; 10 findings fixed (marked "second review"
+  above). New tests: no upstream and no leftover `refs/sunbeam/` ref for a fork checkout, full refs in checkout plans,
+  `shellArg`, the extension-vs-CLI fetch error, SCP without a user, Windows paths, HTTPS hosts without a dot, a partial
+  clone's remotes, the stale prompt warning, and GitHub prompts in the slash fallback. `npm run check:full` then
+  passed: 994 unit tests, 278 integration tests, the packaging gate and the VSIX smoke test.
 
 ## #39 — Flaky chat scroll-follow tests on slow runs ✅
 
