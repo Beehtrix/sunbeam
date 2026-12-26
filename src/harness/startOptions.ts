@@ -75,21 +75,22 @@ function warnTemplates(
     templatePaths(value, label, paths);
     for (const p of paths)
       warn(
-        `${where}.${p}: \${env:…} is not expanded — start presets do not expand templates, so the agent gets the ` +
-          'placeholder; put the variable in the harness "env" setting and use the same template in the harness ' +
-          'launch instead.',
+        `${where}.${p}: \${env:…} is not expanded in start options or presets, so the agent gets the placeholder ` +
+          'text; set the variable in the harness "env" setting instead, where the template is expanded.',
       );
   }
 }
 
 /**
  * Validates start options from the settings (untrusted input). Invalid parts are reported through `warn` and left
- * out; nothing throws.
+ * out; nothing throws. `warnKept` gets the warnings about valid parts that are kept (templates, which are not
+ * expanded), for callers that refuse invalid input.
  */
 export function parseStartOptions(
   raw: unknown,
   where: string,
   warn: (message: string) => void,
+  warnKept: (message: string) => void = warn,
 ): StartOptionsSpec | undefined {
   if (raw === undefined) return undefined;
   if (!isRecord(raw)) {
@@ -114,22 +115,25 @@ export function parseStartOptions(
     else warn(`${where}.meta: expected an object; ignored.`);
   }
   const startupCommands: StartupCommand[] = [];
+  /** By index in the settings, so a warning names the right entry even after an ignored one. */
+  const commandTexts: (string | undefined)[] = [];
   const commands = raw['startupCommands'];
   if (commands !== undefined) {
     if (!Array.isArray(commands)) warn(`${where}.startupCommands: expected an array; ignored.`);
     else
       commands.forEach((c: unknown, i) => {
-        if (typeof c === 'string' && c.trim())
-          startupCommands.push({ text: c.trim(), rerunOnReconnect: false });
-        else if (isRecord(c) && typeof c['text'] === 'string' && c['text'].trim())
-          startupCommands.push({
-            text: c['text'].trim(),
-            rerunOnReconnect: c['rerunOnReconnect'] === true,
-          });
-        else
+        const text = isRecord(c) ? c['text'] : c;
+        if (typeof text !== 'string' || !text.trim()) {
           warn(
             `${where}.startupCommands[${i}]: expected a string or { text, rerunOnReconnect }; ignored.`,
           );
+          return;
+        }
+        commandTexts[i] = text;
+        startupCommands.push({
+          text: text.trim(),
+          rerunOnReconnect: isRecord(c) && c['rerunOnReconnect'] === true,
+        });
       });
   }
   warnTemplates(
@@ -137,18 +141,22 @@ export function parseStartOptions(
     [
       ['configOptions', Object.fromEntries(configOptions.map((o) => [o.configId, o.value]))],
       ['meta', meta],
-      ['startupCommands', startupCommands.map((c) => c.text)],
+      ['startupCommands', commandTexts],
     ],
-    warn,
+    warnKept,
   );
   return { configOptions, ...(meta ? { meta } : {}), startupCommands };
 }
 
-/** Validates presets from the settings; entries without an `id` are reported and left out. */
+/**
+ * Validates presets from the settings; entries without an `id` are reported and left out. `warn` and `warnKept` as
+ * in `parseStartOptions`.
+ */
 export function parseStartPresets(
   raw: unknown,
   where: string,
   warn: (message: string) => void,
+  warnKept: (message: string) => void = warn,
 ): StartPreset[] {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) {
@@ -162,7 +170,7 @@ export function parseStartPresets(
       warn(`${at}: a preset needs an "id"; ignored.`);
       return;
     }
-    const spec = parseStartOptions(p, at, warn) ?? EMPTY;
+    const spec = parseStartOptions(p, at, warn, warnKept) ?? EMPTY;
     const id = p['id'].trim();
     presets.push({
       ...spec,

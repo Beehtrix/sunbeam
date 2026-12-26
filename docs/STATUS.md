@@ -561,6 +561,8 @@ go to workspace settings (`scope: "workspace"`, needs an open folder).
   path for every `${env:…}` in `meta` (nested), `configOptions` and `startupCommands` (string or `{ text }`), naming
   the harness, the preset (if any) and the field, never the value, and pointing at the harness `env` setting. The
   value is still passed through unchanged — a warning, not a behavior change — and each settings change warns once.
+  These warnings have their own callback (`warnKept`, by default `warn`): `set_start_preset` refuses invalid parts but
+  not a template the user wrote, so such a preset can still be changed; new templates are refused as before.
 - **Protocol log:** `formatPayload` now runs `redactSecrets` over every string in the payload, so a token inside an
   argument, URL or prompt text is redacted in trace output too. It runs per string (review finding P3): over the
   serialized JSON, its `name: value` rule also redacted `idempotencyKey`. `redact()` also masks the array element

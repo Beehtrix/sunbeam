@@ -56,7 +56,8 @@ suite('session start options (#28): settings and merging', () => {
       warnings[0] ?? '',
       /sunbeam\.harnesses\["claude"\]\.startOptions\.configOptions\.model/,
     );
-    assert.match(warnings[0] ?? '', /presets do not expand/);
+    // The same text for the harness defaults (here) and for presets.
+    assert.match(warnings[0] ?? '', /not expanded in start options or presets/);
     assert.match(warnings[1] ?? '', /startOptions\.meta\.claudeCode\.headers\.token/);
     assert.match(warnings[2] ?? '', /startOptions\.startupCommands\[0\]/);
     for (const w of warnings) {
@@ -84,6 +85,43 @@ suite('session start options (#28): settings and merging', () => {
     assert.equal(presetWarnings.length, 1);
     assert.match(presetWarnings[0] ?? '', /presets\[0\]\.startupCommands\[0\]/);
     assert.doesNotMatch(presetWarnings[0] ?? '', /TOKEN/);
+  });
+
+  test('a template warning names the startup command by its place in the settings', () => {
+    const warnings: string[] = [];
+    const spec = parseStartOptions(
+      { startupCommands: ['', '/login ${env:TOKEN}', 7, { text: '/x ${env:TOKEN}' }] },
+      'h',
+      (m) => warnings.push(m),
+    );
+    assert.deepEqual(
+      spec?.startupCommands.map((c) => c.text),
+      ['/login ${env:TOKEN}', '/x ${env:TOKEN}'],
+    );
+    assert.deepEqual(
+      warnings.map((w) => [w.split(':')[0], w.includes('not expanded')]),
+      [
+        ['h.startupCommands[0]', false],
+        ['h.startupCommands[2]', false],
+        ['h.startupCommands[1]', true],
+        ['h.startupCommands[3]', true],
+      ],
+    );
+  });
+
+  test('template warnings can be told apart from invalid parts', () => {
+    const invalid: string[] = [];
+    const kept: string[] = [];
+    parseStartPresets(
+      [{ id: 'p', configOptions: { model: '${env:MODEL}', effort: 3 } }],
+      'presets',
+      (m) => invalid.push(m),
+      (m) => kept.push(m),
+    );
+    assert.equal(invalid.length, 1);
+    assert.match(invalid[0] ?? '', /^presets\[0\]\.configOptions\.effort: expected/);
+    assert.equal(kept.length, 1);
+    assert.match(kept[0] ?? '', /^presets\[0\]\.configOptions\.model: .*not expanded/);
   });
 
   test('parse: config options in order, meta, commands as strings or objects; invalid parts reported', () => {
