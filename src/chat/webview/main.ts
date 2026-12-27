@@ -22,8 +22,15 @@ import {
   steeringWheelIcon,
   untitledButtons,
 } from './dom';
-import { droppedUris, fromBase64, imageFiles, prepareImage } from './imageInput';
-import { MAX_IMAGES, NO_IMAGES_NOTICE, TOO_MANY_IMAGES_NOTICE } from './images';
+import { clipboardImages, droppedUris, fromBase64, imageFiles, prepareImage } from './imageInput';
+import {
+  clipboardHasText,
+  isImagePasteKey,
+  MAX_IMAGES,
+  NO_CLIPBOARD_IMAGE_NOTICE,
+  NO_IMAGES_NOTICE,
+  TOO_MANY_IMAGES_NOTICE,
+} from './images';
 import {
   type AttachmentView,
   type ChatItem,
@@ -35,7 +42,9 @@ import {
   type QueuedPromptView,
   type RenderedButton,
   type RenderedComposer,
+  type RenderedFileCard,
   type RenderedHeaderToggle,
+  type RenderedUsage,
   type RenderedTooltip,
   type RenderedComposerButton,
   type RenderedItem,
@@ -55,15 +64,17 @@ import {
 } from './promptHistory';
 import { copyText, MARKDOWN_CHANGED } from './markdown';
 import { renderItem, statusPill, type RenderContext } from './render';
+import { cardsToCollapse } from './cardVisibility';
 import { BOTTOM_SLOP, distanceFromBottom, followingHides, ScrollPin } from './scrollPin';
 import {
   foldedIds,
   groupKeyAction,
   groupState,
   groupSummary,
+  hiddenWithToolCalls,
   toolGroups,
   type ToolRow,
-} from './toolGroups';
+} from './toolVisibility';
 import { customIcon, isCustomIcon } from './customIcons';
 import { installTooltips, tooltipOf } from './tooltip';
 
@@ -84,6 +95,9 @@ const imageData = new Map<string, { mimeType: string; data: string }>();
 const ctx: RenderContext = {
   post,
   open: new Map(),
+  selectedFindings: new Map(),
+  fixPending: new Set(),
+  findingControls: new Map(),
   reveal: (itemId) => {
     scrollToItem(itemId);
   },
@@ -107,10 +121,20 @@ list.append(empty);
 let view: ChatView | undefined;
 const elements = new Map<string, HTMLElement>();
 let order: string[] = [];
-/** What grouping hidden tool calls needs of each item (#81), by id. */
+/** What grouping and hiding tool calls needs of each item (#81, #231), by id. */
 const rows = new Map<string, ToolRow>();
-/** Hidden tool calls (#81): one line per run of tool calls, keyed by the run's first tool call. */
+/** Shown tool calls (#81, #233): one line per run of tool calls, keyed by the run's first tool call. */
 const groupLines = new Map<string, HTMLElement>();
+/**
+ * Tool calls shown while tool calls are hidden (#231): a walkthrough's command reveals its card (#73). Forgotten
+ * when the setting changes.
+ */
+const revealedTools = new Set<string>();
+/**
+ * Walkthroughs shown while walkthroughs are hidden (#114): the Session Info "Last turn" row scrolls to one. Forgotten
+ * when the setting changes.
+ */
+const revealedWalkthroughs = new Set<string>();
 
 // Follow new content while the view is at the bottom (#30). The observer catches every growth, including
 // growth after an update: `content-visibility: auto` items getting their real height, details being opened,
@@ -343,7 +367,12 @@ function renderHeader(v: ChatView): void {
 }
 
 function renderBanner(hd: ChatView['header']): void {
-  const key = [hd.subagentOf ?? null, hd.temporaryOf ?? null, hd.connection ?? null];
+  const key = [
+    hd.subagentOf ?? null,
+    hd.temporaryOf ?? null,
+    hd.delegateOf ?? null,
+    hd.connection ?? null,
+  ];
   renderKeyed(banner, JSON.stringify(key), () => {
     if (hd.temporaryOf) {
       const t = hd.temporaryOf;
@@ -358,6 +387,21 @@ function renderBanner(hd: ChatView['header']): void {
         icon('history'),
         ` Temporary session for ${t.originTitle} — ${t.state}, read-only · `,
         origin,
+      ];
+    }
+    if (hd.delegateOf) {
+      const d = hd.delegateOf;
+      const caller = h('a', { href: '#', class: 'link' }, 'Open caller chat');
+      caller.addEventListener('click', (e) => {
+        e.preventDefault();
+        post({ type: 'openChat', sessionId: d.callerId });
+      });
+      banner.className = 'banner';
+      banner.hidden = false;
+      return [
+        icon('git-pull-request-go-to-changes'),
+        ` Delegate of ${d.callerTitle} — ${d.state}, read-only · `,
+        caller,
       ];
     }
     if (hd.subagentOf) {
@@ -419,23 +463,43 @@ function renderBanner(hd: ChatView['header']): void {
 
 // ---------------- items ----------------
 
-function upsertItems(items: ChatItem[]): void {
+/** Renders the items; returns the ids rendered for the first time (#124). */
+function upsertItems(items: ChatItem[]): Set<string> {
+  const fresh = new Set<string>();
   for (const item of items) {
     rows.set(
       item.id,
       item.kind === 'tool'
         ? { id: item.id, kind: item.kind, status: item.status, title: item.title }
-        : { id: item.id, kind: item.kind },
+        : item.kind === 'permission'
+          ? {
+              id: item.id,
+              kind: item.kind,
+              status: item.outcome !== undefined ? 'answered' : 'pending',
+              title: item.title,
+            }
+          : { id: item.id, kind: item.kind },
     );
     const el = renderItem(ctx, item);
     const old = elements.get(item.id);
     if (old) {
       resizes.unobserve(old);
       old.replaceWith(el);
-    }
+    } else fresh.add(item.id);
     elements.set(item.id, el);
     resizes.observe(el);
   }
+  return fresh;
+}
+
+/**
+ * Drops what the webview keeps by item id for items no longer in the chat (`/clear`, a trimmed transcript, a
+ * snapshot without them): the review state of #164, whose fix controls hold the item's detached cards.
+ */
+function forgetRemovedItems(keep: ReadonlySet<string>): void {
+  for (const map of [ctx.findingControls, ctx.selectedFindings, findingAnswers])
+    for (const id of map.keys()) if (!keep.has(id)) map.delete(id);
+  for (const id of ctx.fixPending) if (!keep.has(id)) ctx.fixPending.delete(id);
 }
 
 function applyOrder(ids: string[]): void {
@@ -448,6 +512,8 @@ function applyOrder(ids: string[]): void {
       rows.delete(id);
     }
   }
+  // Also after a snapshot, which replaced the elements before calling this.
+  forgetRemovedItems(keep);
   // Append in order; elements already in place are moved only when out of order.
   let previous: Element | null = null;
   for (const id of ids) {
@@ -473,12 +539,13 @@ function nextItem(el: Element | null): Element | null {
 }
 
 /**
- * Open state of a hidden tool call group (#118), kept with the cards' (`ctx.open`), by tool call: the toggle sets it
+ * Open state of a tool call group (#118), kept with the cards' (`ctx.open`), by tool call: the toggle sets it
  * for the run's first one, which wins; each render copies it to the others (`groupState`).
  */
 const groupKey = (firstId: string) => `toolGroup/${firstId}`;
 
 function toggleGroup(line: HTMLElement): void {
+  if (line.dataset['foldable'] !== 'true') return;
   const key = groupKey(line.dataset['group'] ?? '');
   const open = !(ctx.open.get(key) ?? false);
   ctx.open.set(key, open);
@@ -496,16 +563,27 @@ function toggleGroup(line: HTMLElement): void {
   reportRendered();
 }
 
+/** Whether tool calls were shown at the last render; undefined before the first one. */
+let toolsShown: boolean | undefined;
+
 /**
- * Shown or hidden tool calls (#81), over the whole history. Hidden: each run of consecutive tool calls is one
- * line before the run, the tool running now (cut to fit) or, when none runs, "N tool calls, M failures";
- * failed tool calls keep their card. A line expands (#118) to show all of its run's cards, failed ones included.
+ * Shown or hidden tool calls (#81, #231, #233), over the whole history. Shown: each run of consecutive tool calls
+ * and permission requests (#162) is one line before the run, the tool running now (cut to fit) or, when none runs,
+ * "N tool calls, P permissions, M failures"; the line expands (#118) to the run's cards, each collapsed or expanded
+ * as left. Hidden: tool calls leave no trace, like walkthroughs and plans; a card a walkthrough revealed (#73)
+ * stays until the setting changes. Either way, a permission request waiting for an answer keeps its card.
  */
 function applyToolVisibility(): void {
-  const hide = view?.showToolCalls === false;
+  const shown = view?.showToolCalls !== false;
+  if (toolsShown !== shown) revealedTools.clear();
+  toolsShown = shown;
   // Hidden walkthroughs and plan cards (#120, #122) leave no trace, so they do not split a run either.
-  const groups = hide
-    ? toolGroups(order.flatMap((id) => rows.get(id) ?? []).filter((r) => !cardHidden(r.kind)))
+  const groups = shown
+    ? toolGroups(
+        order
+          .flatMap((id) => rows.get(id) ?? [])
+          .filter((r) => !cardHidden(r.kind) || revealedWalkthroughs.has(r.id)),
+      )
     : [];
   const keep = new Set<string>();
   for (const g of groups) {
@@ -519,14 +597,13 @@ function applyToolVisibility(): void {
         class: 'item tool-group',
         'data-kind': 'toolGroup',
         'data-group': firstId,
-        role: 'button',
-        tabindex: '0',
       });
       const target = line;
       line.addEventListener('click', () => {
         toggleGroup(target);
       });
       const onKey = (e: KeyboardEvent) => {
+        if (target.dataset['foldable'] !== 'true') return;
         const action = groupKeyAction(e.type, e.key, e.repeat);
         if (action === 'ignore') return;
         e.preventDefault(); // Space would scroll the list
@@ -542,27 +619,44 @@ function applyToolVisibility(): void {
     // Kept under each of the run's tool calls, so it survives the run starting at another one (trimmed history).
     if (stored !== undefined) for (const id of g.ids) ctx.open.set(groupKey(id), stored);
     const text = g.running ?? groupSummary(g);
-    const state = g.running ? 'running' : 'done';
-    // Rebuilt only when its text or state changes, so the spinner keeps turning; a toggle swaps only the chevron.
-    if (line.dataset['text'] !== text || line.dataset['state'] !== state) {
+    // Waiting for the user's answer to a permission request (#162) is not work in progress: no spinner.
+    const state = g.waiting ? 'waiting' : g.running ? 'running' : 'done';
+    const foldable = g.foldable;
+    // Rebuilt only when its text, state or toggle changes, so the spinner keeps turning; a toggle swaps only the chevron.
+    if (
+      line.dataset['text'] !== text ||
+      line.dataset['state'] !== state ||
+      line.dataset['foldable'] !== String(foldable)
+    ) {
       line.dataset['text'] = text;
       line.dataset['state'] = state;
+      line.dataset['foldable'] = String(foldable);
       line.dataset['builds'] = String(Number(line.dataset['builds'] ?? 0) + 1);
       line.replaceChildren(
-        icon('chevron-right', 'chevron'),
-        icon(g.running ? 'loading~spin' : 'tools'),
+        ...(foldable ? [icon('chevron-right', 'chevron')] : []),
+        icon(state === 'waiting' ? 'shield' : state === 'running' ? 'loading~spin' : 'tools'),
         h('span', { class: 'tool-group-text' }, text),
       );
       line.removeAttribute('aria-expanded'); // set below, with the chevron of the new content
     }
-    if (line.getAttribute('aria-expanded') !== String(expanded)) {
-      line.setAttribute('aria-expanded', String(expanded));
-      const chevron = line.querySelector('.chevron');
-      chevron?.classList.toggle('codicon-chevron-down', expanded);
-      chevron?.classList.toggle('codicon-chevron-right', !expanded);
+    if (foldable) {
+      if (line.getAttribute('role') !== 'button') line.setAttribute('role', 'button');
+      if (line.getAttribute('tabindex') !== '0') line.setAttribute('tabindex', '0');
+      if (line.getAttribute('aria-expanded') !== String(expanded)) {
+        line.setAttribute('aria-expanded', String(expanded));
+        const chevron = line.querySelector('.chevron');
+        chevron?.classList.toggle('codicon-chevron-down', expanded);
+        chevron?.classList.toggle('codicon-chevron-right', !expanded);
+      }
+      const tip = `${text} (${expanded ? 'hide' : 'show'} the tool calls)`;
+      if (tooltipOf(line) !== tip) line.title = tip;
+    } else {
+      line.removeAttribute('role');
+      line.removeAttribute('tabindex');
+      line.removeAttribute('aria-expanded');
+      delete line.dataset['tooltip'];
+      if (line.title !== text) line.title = text;
     }
-    const tip = `${text} (${expanded ? 'hide' : 'show'} the tool calls)`;
-    if (tooltipOf(line) !== tip) line.title = tip;
     if (first.previousElementSibling !== line) first.before(line);
   }
   for (const [id, line] of groupLines) {
@@ -571,7 +665,13 @@ function applyToolVisibility(): void {
     line.remove();
     groupLines.delete(id);
   }
-  const folded = foldedIds(groups, rows, (firstId) => ctx.open.get(groupKey(firstId)) ?? false);
+  const folded = shown
+    ? foldedIds(groups, rows, (firstId) => ctx.open.get(groupKey(firstId)) ?? false)
+    : new Set(
+        [...elements.keys()].filter(
+          (id) => !revealedTools.has(id) && hiddenWithToolCalls(rows.get(id)),
+        ),
+      );
   for (const [id, el] of elements) el.classList.toggle('tool-hidden', folded.has(id));
 }
 
@@ -587,21 +687,29 @@ const cardsShown = new Map<'walkthrough' | 'plan', boolean>();
 
 /**
  * Shown or hidden walkthroughs (#120) and plan cards (#122), over the whole history; hidden ones leave no
- * placeholder. Turned back on, the cards already there show collapsed (#122); later ones follow their own rule.
+ * placeholder. Turned back on, the cards already there show collapsed (#122); later ones follow their own rule, also
+ * those first rendered in the same update, `fresh` (#124).
  */
-function applyCardVisibility(): void {
+function applyCardVisibility(fresh: ReadonlySet<string> = new Set()): void {
+  const shownAgain = new Set<string>();
   for (const kind of ['walkthrough', 'plan'] as const) {
     const shown = !cardHidden(kind);
-    const shownAgain = shown && cardsShown.get(kind) === false;
+    if (shown && cardsShown.get(kind) === false) shownAgain.add(kind);
+    if (kind === 'walkthrough' && cardsShown.get(kind) !== shown) revealedWalkthroughs.clear();
     cardsShown.set(kind, shown);
     for (const el of elements.values()) {
       if (el.dataset['kind'] !== kind) continue;
-      el.hidden = !shown;
-      if (!shownAgain) continue;
-      ctx.open.set(`${el.dataset['id'] ?? ''}/${kind}`, false);
-      const details = el.querySelector<HTMLDetailsElement>(':scope > .card > details');
-      if (details) details.open = false;
+      el.hidden = !shown && !revealedWalkthroughs.has(el.dataset['id'] ?? '');
     }
+  }
+  // Almost every update (streaming every 30 ms) turns nothing back on: skip the scan.
+  if (shownAgain.size === 0) return;
+  for (const id of cardsToCollapse(rows.values(), shownAgain, fresh)) {
+    const el = elements.get(id);
+    if (!el) continue;
+    ctx.open.set(`${id}/${el.dataset['kind'] ?? ''}`, false);
+    const details = el.querySelector<HTMLDetailsElement>(':scope > .card > details');
+    if (details) details.open = false;
   }
 }
 
@@ -613,7 +721,8 @@ const RUNNING_PLACEHOLDER = 'The agent is working. Enter queues a prompt, sent w
 const STEER_PLACEHOLDER =
   'The agent is working. Enter queues a prompt for when it is done; Steer sends it into the running turn now.';
 /** The steer shortcut as shown in titles (#84). */
-const STEER_KEY = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘Enter' : 'Ctrl+Enter';
+const MAC = /Mac|iPhone|iPad/.test(navigator.platform);
+const STEER_KEY = MAC ? '⌘Enter' : 'Ctrl+Enter';
 const input = h('textarea', {
   class: 'input',
   rows: '1',
@@ -625,7 +734,12 @@ const input = h('textarea', {
 });
 /** The agent's argument hint, greyed out after `/<name> ` (#80); the typed text is invisible, for alignment. */
 const ghost = h('div', { class: 'input-ghost', 'aria-hidden': 'true', hidden: true });
-const inputWrap = h('div', { class: 'input-wrap' }, input, ghost);
+/**
+ * #291: measures the grey suggestion (the placeholder, which takes no height) as if typed: laid out like the input's
+ * text, never shown. Writing it into the input instead would reset the input's undo history.
+ */
+const measure = h('div', { class: 'input-measure', 'aria-hidden': 'true' });
+const inputWrap = h('div', { class: 'input-wrap' }, input, ghost, measure);
 // The button row under the input (#91): tools on the left, Send (or Stop) at the right end.
 const sendButton = h('button', { class: 'button primary send', 'data-action': 'send' });
 /** Sends the prompt into the running turn (#84), left of Send / Stop; shown while a turn runs and the agent can steer. */
@@ -683,13 +797,38 @@ const dictateButton = iconButton('mic', DICTATE_TITLE, () => {
   reportRendered();
 });
 dictateButton.dataset['action'] = 'dictate';
-/** Code review (#82): the host asks which review to run (uncommitted, branch vs base, a commit). */
+/** Reset (#180): a new session takes this one's place (as `/clear` for agents that refuse it); the draft moves along. */
+const resetButton = iconButton(
+  'refresh',
+  "Reset session: a new session takes this one's place",
+  () => {
+    hideSuggestions();
+    // The draft is taken now: until the host disables the composer, nothing typed or edited could follow it.
+    lockComposer();
+    post({ type: 'resetSession', draft: input.value });
+  },
+);
+resetButton.dataset['action'] = 'reset-session';
+/** Code review (#82): runs the Review branch prompt (#248; other reviews are in Session Info and the palette). */
 // Badged (#140): it runs a Prompt Library prompt.
-const reviewButton = iconButton('sunbeam-prompt-code-review', 'Review changes…', () => {
+const reviewButton = iconButton('sunbeam-prompt-code-review', 'Review branch', () => {
   hideSuggestions();
   post({ type: 'review' });
 });
 reviewButton.dataset['action'] = 'review';
+/** #248: the session delegates the branch review to every review preset and merges their findings. */
+const committeeButton = iconButton(
+  'sunbeam-prompt-organization',
+  'Review branch with committee',
+  () => {
+    // Off by `aria-disabled` (#248 review): a disabled button may get no right-click, and its menu (Manage
+    // Presets) is what helps then.
+    if (committeeButton.getAttribute('aria-disabled') === 'true') return;
+    hideSuggestions();
+    post({ type: 'reviewCommittee' });
+  },
+);
+committeeButton.dataset['action'] = 'review-committee';
 
 /**
  * Right-click on Review (#134): VS Code shows the `webview/context` menu (Run With…) for this section. The context
@@ -698,6 +837,12 @@ reviewButton.dataset['action'] = 'review';
 function setReviewContext(sessionId: string): void {
   reviewButton.dataset['vscodeContext'] = JSON.stringify({
     webviewSection: 'review',
+    sessionId,
+    preventDefaultContextMenuItems: true,
+  });
+  // #248: right-click on the committee button offers Manage Presets.
+  committeeButton.dataset['vscodeContext'] = JSON.stringify({
+    webviewSection: 'reviewCommittee',
     sessionId,
     preventDefaultContextMenuItems: true,
   });
@@ -734,7 +879,9 @@ composer.append(
       historyButton,
       editButton,
       dictateButton,
+      resetButton,
       reviewButton,
+      committeeButton,
     ),
     h('div', { class: 'end' }, steerButton, sendButton),
   ),
@@ -742,11 +889,35 @@ composer.append(
   reason,
 );
 
-/** Prompts waiting for the turn to end: oldest first, each can be edited (back into the input) or removed. */
-function renderQueue(items: QueuedPromptView[]): void {
+/** Reset (#180): input, toolbar and queue are frozen at once; the next composer update sets them again. */
+function lockComposer(): void {
+  input.disabled = true;
+  for (const button of [
+    attachButton,
+    slashButton,
+    promptButton,
+    historyButton,
+    editButton,
+    dictateButton,
+    resetButton,
+    reviewButton,
+    committeeButton,
+    steerButton,
+  ])
+    button.disabled = true;
+  if (!stopMode()) sendButton.disabled = true;
+  renderQueue(view?.composer.queued ?? [], false);
+  renderPromptSuggestions();
+}
+
+/**
+ * Prompts waiting for the turn to end: oldest first, each can be edited (back into the input) or removed. Not
+ * while the composer is disabled (a new session taking this one's place moves the queue to it, #180).
+ */
+function renderQueue(items: QueuedPromptView[], enabled: boolean): void {
   queue.hidden = items.length === 0;
-  // Rebuilt only when the queue changes (#120): its buttons keep their tooltips across updates.
-  renderKeyed(queue, JSON.stringify(items), () =>
+  // Rebuilt only when the queue or `enabled` changes (#120): its buttons keep their tooltips across updates.
+  renderKeyed(queue, JSON.stringify({ items, enabled }), () =>
     items.map((q) => {
       const edit = iconButton('edit', 'Edit (moves it back into the input)', () => {
         post({ type: 'editQueued', id: q.id });
@@ -754,6 +925,8 @@ function renderQueue(items: QueuedPromptView[]): void {
       const remove = iconButton('close', 'Remove from the queue', () => {
         post({ type: 'removeQueued', id: q.id });
       });
+      edit.disabled = !enabled;
+      remove.disabled = !enabled;
       const firstLine = q.text.trim().split('\n')[0] ?? '';
       const n = q.attachments.length;
       return h(
@@ -791,6 +964,63 @@ function setInput(text: string, onlyIfEmpty: boolean): void {
   reportRendered();
 }
 
+/**
+ * #88: the suggestion update (`promptSuggestionsSeq`) a sent prompt answered. Its suggestion stays hidden until the
+ * agent sends another update: views that arrive meanwhile (the attachments reset, a slash-command fallback) still
+ * carry it.
+ */
+let sentSuggestions: number | undefined;
+/** #291: which of the agent's suggestions the grey text shows (Alt+] / Alt+[ cycle), and for which update. */
+let suggestionShown = 0;
+let suggestionShownSeq = 0;
+/** #291: the suggestion the empty input shows as grey text; '' when none. */
+let promptSuggestionText = '';
+
+/** The input's usual placeholder: what Enter does now. */
+function composerPlaceholder(): string {
+  const c = view?.composer;
+  return c?.canSteer ? STEER_PLACEHOLDER : c?.running ? RUNNING_PLACEHOLDER : IDLE_PLACEHOLDER;
+}
+
+/**
+ * #291: the agent's suggestion as grey text in the empty input (its placeholder), the caret at the start. Typing
+ * replaces it, Tab takes it (`acceptPromptSuggestion`); it shows again whenever the input is emptied, until a prompt
+ * is sent or the agent sends a new list.
+ */
+function renderPromptSuggestions(): void {
+  const list = view?.composer.promptSuggestions ?? [];
+  const seq = view?.composer.promptSuggestionsSeq ?? 0;
+  if (sentSuggestions !== undefined && sentSuggestions !== seq) sentSuggestions = undefined;
+  if (seq !== suggestionShownSeq) {
+    suggestionShownSeq = seq;
+    suggestionShown = 0;
+  }
+  const show = list.length > 0 && seq !== sentSuggestions && !input.disabled && input.value === '';
+  const text = show ? (list[suggestionShown % list.length] ?? '') : '';
+  input.placeholder = text || composerPlaceholder();
+  if (text === promptSuggestionText) return;
+  promptSuggestionText = text;
+  // A long suggestion wraps: the input grows to show all of it, as if typed.
+  autosize();
+}
+
+/** #291: Tab in the empty input: the suggestion becomes its text, the caret at the end (not sent). */
+function acceptPromptSuggestion(): void {
+  const text = promptSuggestionText;
+  setInput(text, true);
+  input.focus();
+  input.setSelectionRange(text.length, text.length);
+}
+
+/** #291: Alt+] / Alt+[ show the agent's next / previous suggestion. */
+function cyclePromptSuggestion(step: 1 | -1): void {
+  const n = view?.composer.promptSuggestions.length ?? 0;
+  if (n < 2) return;
+  suggestionShown = (suggestionShown + step + n) % n;
+  renderPromptSuggestions();
+  reportRendered();
+}
+
 function renderChips(): void {
   renderSendButton();
   chips.replaceChildren(
@@ -813,7 +1043,17 @@ function renderChips(): void {
 
 function autosize(): void {
   input.style.height = 'auto';
-  input.style.height = `${Math.min(input.scrollHeight, 240)}px`;
+  let height = input.scrollHeight;
+  // The grey suggestion (#291) is the placeholder, which takes no height of its own: measured as if typed.
+  if (promptSuggestionText && input.value === '') {
+    // A final line break still counts as a line, as in the input.
+    measure.textContent = promptSuggestionText.endsWith('\n')
+      ? `${promptSuggestionText}\u200b`
+      : promptSuggestionText;
+    height = Math.max(height, measure.scrollHeight);
+    measure.textContent = '';
+  }
+  input.style.height = `${Math.min(height, 240)}px`;
   saveDraft();
 }
 
@@ -832,6 +1072,42 @@ function savedState(): ChatWebviewState | undefined {
   return typeof s?.sessionId === 'string' ? (s as ChatWebviewState) : undefined;
 }
 
+let lastPostedDraft = '';
+let draftTimer: ReturnType<typeof setTimeout> | undefined;
+
+function flushDraft(immediate = false): void {
+  if (!view) return;
+  const text = input.value;
+  if (text === lastPostedDraft) {
+    if (draftTimer) {
+      clearTimeout(draftTimer);
+      draftTimer = undefined;
+    }
+    return;
+  }
+  if (immediate || text === '') {
+    if (draftTimer) {
+      clearTimeout(draftTimer);
+      draftTimer = undefined;
+    }
+    lastPostedDraft = text;
+    post({ type: 'draft', text });
+    return;
+  }
+  if (draftTimer) clearTimeout(draftTimer);
+  draftTimer = setTimeout(() => {
+    draftTimer = undefined;
+    flushDraft(true);
+  }, 150);
+}
+
+window.addEventListener('pagehide', () => {
+  flushDraft(true);
+});
+input.addEventListener('blur', () => {
+  flushDraft(true);
+});
+
 function saveDraft(): void {
   if (!view) return;
   vscode.setState({
@@ -839,6 +1115,7 @@ function saveDraft(): void {
     draft: input.value,
     selection: [input.selectionStart, input.selectionEnd],
   } satisfies ChatWebviewState);
+  flushDraft(false);
 }
 
 /** After the page was destroyed (hidden tab) or reloaded: the draft typed before, if this is a new page. */
@@ -863,6 +1140,9 @@ function send(steer = false): void {
     attachmentIds: attachments.map((a) => a.id),
     ...(steer ? { steer: true } : {}),
   });
+  // #88: the sent prompt answers them; hidden until the agent's next list (or none). Before clearing the input,
+  // which renders them.
+  sentSuggestions = view.composer.promptSuggestionsSeq;
   clearInput();
 }
 
@@ -886,6 +1166,8 @@ interface Suggestion {
   details: () => (Node | string | null)[];
   /** Tab inserts; Enter and a click also send settings values, which the host applies at once. */
   accept: (send: boolean) => void;
+  /** #248 review: shown dimmed; accepting it only says why. */
+  unavailable?: boolean | undefined;
 }
 
 let suggestionKind: RenderedSuggestions['kind'] = 'command';
@@ -988,12 +1270,21 @@ function promptSuggestion({ item: p, ranges }: Ranked<ComposerPrompt>): Suggesti
         ? h('div', { class: 'detail-text' }, p.description)
         : h('div', { class: 'muted' }, 'No description.'),
       detailLine('From', p.source),
-      h('div', { class: 'muted' }, 'Enter sends it; Tab puts it into the input.'),
+      // #248: listed, but the host refuses it here and says why.
+      p.unavailable
+        ? h('div', { class: 'muted' }, `Not available here: ${p.unavailable}`)
+        : h('div', { class: 'muted' }, 'Enter sends it; Tab puts it into the input.'),
     ],
+    unavailable: p.unavailable !== undefined,
     // The host fills the prompt's variables (it may ask for a commit or a file), then sends it and empties the
     // input, or puts the text into it. Until then the typed text stays, and a cancel leaves it.
     accept: (andSend) => {
       if (!view?.composer.enabled) return;
+      // #248 review: not available here; the list stays open with the typed text.
+      if (p.unavailable) {
+        showNotice(`${p.name}: ${p.unavailable}`);
+        return;
+      }
       post({
         type: 'usePrompt',
         id: p.id,
@@ -1127,6 +1418,7 @@ function showSuggestions(kind: RenderedSuggestions['kind'], items: Suggestion[])
           role: 'option',
           id: `suggest-${i}`,
           'aria-selected': 'false',
+          ...(item.unavailable ? { class: 'unavailable', 'aria-disabled': 'true' } : {}),
           // The full prompt, beyond the three lines shown (#62).
           ...(kind === 'history' ? { title: item.label } : {}),
         },
@@ -1208,6 +1500,20 @@ function onKey(e: KeyboardEvent): void {
       return;
     }
   }
+  // #291: Tab takes the grey suggestion; Alt+] / Alt+[ (by key position: on macOS Option changes the character)
+  // show the next / previous one. Any other input replaces it.
+  if (promptSuggestionText && !e.ctrlKey && !e.metaKey && !e.isComposing) {
+    if (e.key === 'Tab' && !e.shiftKey && !e.altKey) {
+      e.preventDefault();
+      acceptPromptSuggestion();
+      return;
+    }
+    if (e.altKey && (e.code === 'BracketRight' || e.code === 'BracketLeft')) {
+      e.preventDefault();
+      cyclePromptSuggestion(e.code === 'BracketRight' ? 1 : -1);
+      return;
+    }
+  }
   // Cmd/Ctrl+Enter steers while the agent can take it (#84); otherwise it sends like Enter.
   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
@@ -1259,15 +1565,69 @@ async function attachImages(images: { blob: Blob; name: string; uri?: string }[]
   }
 }
 
-// A pasted screenshot or copied image file becomes an attachment; text in the clipboard is pasted as usual.
+/** Set by Shift+Cmd/Ctrl+V for the `paste` event its `execCommand('paste')` fires (#145). */
+let pasteAsImages = false;
+
+/** Whether the paste under way is Shift+Cmd/Ctrl+V's; clears the flag, so it holds for one paste only. */
+function takePasteAsImages(): boolean {
+  const asImages = pasteAsImages;
+  pasteAsImages = false;
+  return asImages;
+}
+
+// A pasted screenshot or copied image file becomes an attachment. A clipboard that also holds text (a table from
+// Excel, a file copied in Finder) pastes the text only (#145); Shift+Cmd/Ctrl+V attaches its images instead.
 input.addEventListener('paste', (e) => {
   const data = e.clipboardData;
+  const asImages = takePasteAsImages();
+  if (asImages) e.preventDefault();
   if (!data) return;
+  if (!asImages && clipboardHasText(data)) return;
   const files = imageFiles(data.files);
-  if (files.length === 0) return;
-  if (!data.types.includes('text/plain')) e.preventDefault();
+  if (files.length === 0) {
+    // Shift+Cmd/Ctrl+V: no image file on the clipboard; a bitmap may still be readable.
+    if (asImages) void pasteClipboardBitmaps();
+    return;
+  }
+  e.preventDefault();
   void attachImages(files.map((f) => ({ blob: f, name: f.name || 'image.png' })));
 });
+
+input.addEventListener('keydown', (e) => {
+  if (!isImagePasteKey(e, MAC)) return;
+  e.preventDefault();
+  // Not one of VS Code's own shortcuts too; a held key pastes once (#145 review).
+  e.stopPropagation();
+  if (e.repeat || !view?.composer.enabled) return;
+  if (!view.composer.acceptsImages) {
+    showNotice(NO_IMAGES_NOTICE);
+    return;
+  }
+  // VS Code's webview keeps this shortcut from firing a `paste` event: fire one. Its `clipboardData` carries
+  // copied files (Finder), which the async Clipboard API does not; that API is the fallback.
+  pasteAsImages = true;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- the only way to fire a real `paste`; VS Code's webview host pastes the same way
+    document.execCommand('paste');
+  } catch {
+    // Refused: the fallback below.
+  }
+  // The flag is still set when no `paste` event came (the browser refused the command).
+  if (takePasteAsImages()) void pasteClipboardBitmaps();
+});
+
+/** Shift+Cmd/Ctrl+V without image files (#145): attaches the clipboard's bitmap images. */
+async function pasteClipboardBitmaps(): Promise<void> {
+  let images: { blob: Blob; name: string }[];
+  try {
+    images = await clipboardImages();
+  } catch (err) {
+    showNotice(`Could not read the clipboard: ${err instanceof Error ? err.message : String(err)}`);
+    return;
+  }
+  if (images.length === 0) showNotice(NO_CLIPBOARD_IMAGE_NOTICE);
+  else await attachImages(images);
+}
 
 /** A drag the composer takes: files from the OS, or URIs from the Explorer and editor tabs. */
 function isAttachDrag(e: DragEvent): boolean {
@@ -1397,7 +1757,9 @@ function stopMode(): boolean {
   );
 }
 
+/** Follows the input's text (empty or not) and the turn: also renders the prompt suggestion (#88, #291). */
 function renderSendButton(): void {
+  renderPromptSuggestions();
   const c = view?.composer;
   const stop = stopMode();
   const title = stop
@@ -1429,15 +1791,20 @@ function renderComposer(v: ChatView): void {
   editButton.disabled = !c.enabled;
   // The OS dictation types into the focused input (#128): with the input disabled it would have nowhere to go.
   dictateButton.disabled = !c.enabled;
+  resetButton.disabled = !c.enabled;
   reviewButton.disabled = !c.enabled;
+  committeeButton.disabled = !c.enabled;
+  committeeButton.setAttribute('aria-disabled', String(!c.committee.enabled));
+  // The drawn tooltip holds the title once the observer moved it (#125): comparing the native `title` would set it
+  // again on every update (#276).
+  if (tooltipOf(committeeButton) !== c.committee.title) {
+    committeeButton.title = c.committee.title;
+    committeeButton.setAttribute('aria-label', c.committee.title);
+  }
   // While a turn runs, Enter queues the prompt; it is sent when the turn ends.
+  // Also sets the placeholder: the agent's suggestion (#291) or what Enter does.
   renderSendButton();
-  input.placeholder = c.canSteer
-    ? STEER_PLACEHOLDER
-    : c.running
-      ? RUNNING_PLACEHOLDER
-      : IDLE_PLACEHOLDER;
-  renderQueue(c.queued);
+  renderQueue(c.queued, c.enabled);
   history.setEntries(c.history);
   // Commands and current values can change while completing, and may arrive after `/` was typed.
   // The history list follows new prompts too (#62).
@@ -1454,14 +1821,43 @@ function scrollToItem(itemId: string): void {
     elements.get(itemId) ??
     document.querySelector(`[data-key="${CSS.escape(itemId)}"]`)?.closest('.item');
   if (!(el instanceof HTMLElement)) return;
-  if (el.classList.contains('tool-hidden')) {
-    // Hidden tool calls (#81): open the run's group (#118) so the card itself shows.
-    let line = el.previousElementSibling;
-    while (line && !line.classList.contains('tool-group')) line = line.previousElementSibling;
-    if (line instanceof HTMLElement) {
-      ctx.open.set(groupKey(line.dataset['group'] ?? ''), true);
+  if (el.classList.contains('tool-hidden') && el.dataset['id']) {
+    if (toolsShown) {
+      // Folded into its run's line (#118): open the group so the card itself shows.
+      let line = el.previousElementSibling;
+      while (line && !line.classList.contains('tool-group')) line = line.previousElementSibling;
+      if (line instanceof HTMLElement) ctx.open.set(groupKey(line.dataset['group'] ?? ''), true);
+    } else {
+      // Hidden tool calls (#231): show this card only, until the setting changes.
+      revealedTools.add(el.dataset['id']);
+    }
+    applyToolVisibility();
+  }
+  // A walkthrough (#114: the Session Info "Last turn" row) shows even while walkthroughs are hidden, until the
+  // setting changes, and opens.
+  if (el.dataset['kind'] === 'walkthrough' && el.dataset['id']) {
+    if (el.hidden) {
+      revealedWalkthroughs.add(el.dataset['id']);
+      applyCardVisibility();
       applyToolVisibility();
     }
+    const details = el.querySelector<HTMLDetailsElement>(':scope > .card.walkthrough > details');
+    if (details && !details.open) {
+      ctx.open.set(`${el.dataset['id']}/walkthrough`, true);
+      details.open = true;
+    }
+  }
+  // A collapsed generated prompt (#231) opens, so the text searched for shows.
+  const fold = el.querySelector<HTMLDetailsElement>(':scope > .message.user > .prompt-fold');
+  if (fold && !fold.open && el.dataset['id']) {
+    ctx.open.set(`${el.dataset['id']}/prompt`, true);
+    fold.open = true;
+  }
+  // So does a collapsed message between a session and its subagent (#260).
+  const message = el.querySelector<HTMLDetailsElement>(':scope > .card.session-message > details');
+  if (message && !message.open && el.dataset['id']) {
+    ctx.open.set(`${el.dataset['id']}/message`, true);
+    message.open = true;
   }
   scrollToElement(el);
 }
@@ -1469,6 +1865,9 @@ function scrollToItem(itemId: string): void {
 function scrollToElement(el: HTMLElement): void {
   pin.unpin(); // the scroll event re-pins if the item is at the bottom
   el.scrollIntoView({ block: 'center' });
+  // One highlight at a time: a scroll within 1.5 s of the last one moves it.
+  for (const other of list.querySelectorAll('.item.highlight'))
+    if (other !== el) other.classList.remove('highlight');
   el.classList.add('highlight');
   reportRendered();
   setTimeout(() => {
@@ -1478,10 +1877,49 @@ function scrollToElement(el: HTMLElement): void {
 
 /** Test mode: whether a tool card's summary row is a single line (less than two font sizes tall). */
 function summaryOneLine(el: HTMLElement): boolean | undefined {
-  const summary = el.querySelector<HTMLElement>(':scope > .card > details > summary');
+  const summary = el.querySelector<HTMLElement>(
+    ':scope > .card > details > summary, :scope > .card > .permission-row',
+  );
   if (!summary) return undefined;
   const fontSize = parseFloat(getComputedStyle(summary).fontSize) || 13;
   return summary.getBoundingClientRect().height < fontSize * 2;
+}
+
+/** Test mode: how an answered permission's one-line summary fits (#162); undefined for other items. */
+function permissionFit(el: HTMLElement): RenderedItem['permissionFit'] {
+  const card = el.querySelector<HTMLElement>(':scope > .card.permission.answered');
+  const title = card?.querySelector<HTMLElement>('.request-title');
+  const outcome = card?.querySelector<HTMLElement>('.outcome');
+  if (!card || !title || !outcome) return undefined;
+  const right = card.getBoundingClientRect().right + 0.5;
+  return {
+    titleWidth: title.getBoundingClientRect().width,
+    titleInside: title.getBoundingClientRect().right <= right,
+    outcomeInside: outcome.getBoundingClientRect().right <= right,
+    outcomeTruncated: outcome.scrollWidth > outcome.clientWidth,
+    outcomeTooltip: outcome.title,
+  };
+}
+
+/** Test mode: the host's `findingsSent` answers by item id (#164). */
+const findingAnswers = new Map<string, number>();
+
+/** Test mode: an item's finding controls (#164); undefined without finding cards. */
+function renderedFindings(el: HTMLElement): RenderedItem['findings'] {
+  const cards = [...el.querySelectorAll<HTMLElement>('.card.finding')];
+  if (!cards.length) return undefined;
+  const batch = el.querySelector('.fix-findings-label')?.textContent;
+  const answers = findingAnswers.get(el.dataset['id'] ?? '');
+  return {
+    fixButtons: el.querySelectorAll('.finding-fix').length,
+    checkboxes: el.querySelectorAll('.finding-select').length,
+    selected: cards
+      .filter((c) => c.querySelector<HTMLInputElement>('.finding-select')?.checked)
+      .map((c) => Number(c.dataset['finding'])),
+    ...(batch ? { batch } : {}),
+    ...(el.querySelector<HTMLButtonElement>('.fix-findings')?.disabled ? { pending: true } : {}),
+    ...(answers ? { answers } : {}),
+  };
 }
 
 /** Test mode: the computed background and border color of an item's card (#57). */
@@ -1503,17 +1941,22 @@ function renderedTheme(): RenderedTheme {
   return { background: getComputedStyle(document.body).backgroundColor, panelBorder };
 }
 
-/** Test mode: the hidden tool calls' lines (#81), in order. */
+/** Test mode: the tool calls' lines (#81, #233), in order. */
 function renderedToolGroups(): RenderedToolGroup[] {
   return [...list.querySelectorAll<HTMLElement>(':scope > .tool-group')].map((line) => {
     const text = line.querySelector<HTMLElement>('.tool-group-text');
+    const chevron = line.querySelector('.chevron');
     return {
       text: line.dataset['text'] ?? '',
       running: line.dataset['state'] === 'running',
+      interactive: line.getAttribute('role') === 'button',
       expanded: line.getAttribute('aria-expanded') === 'true',
-      chevron: line.querySelector('.chevron')?.classList.contains('codicon-chevron-down')
-        ? 'down'
-        : 'right',
+      chevron: !chevron
+        ? 'none'
+        : chevron.classList.contains('codicon-chevron-down')
+          ? 'down'
+          : 'right',
+      tooltip: tooltipOf(line),
       builds: Number(line.dataset['builds'] ?? 0),
       // One line, cut with an ellipsis rather than wrapped.
       oneLine:
@@ -1541,7 +1984,7 @@ function renderedComposer(): RenderedComposer {
       action: b.dataset['mode'] ?? b.dataset['action'] ?? '',
       icon: codicon ? codicon.slice('codicon-'.length) : (svgIcon ?? b.textContent.trim()),
       title: tooltipOf(b),
-      disabled: b.disabled,
+      disabled: b.disabled || b.getAttribute('aria-disabled') === 'true',
     };
   };
   const row = composer.querySelector<HTMLElement>('.button-row');
@@ -1567,6 +2010,20 @@ function renderedComposer(): RenderedComposer {
     others: [...composer.querySelectorAll('button')].filter(
       (b) => !b.closest('.button-row, .queue, .attachments, .suggest'),
     ).length,
+  };
+}
+
+/** Test mode: the header's context usage bar as drawn. */
+function renderedUsage(): RenderedUsage | undefined {
+  const bar = headerUsage.querySelector<HTMLElement>('.usage-bar');
+  const fill = bar?.querySelector<HTMLElement>('.usage-fill');
+  if (headerUsage.hidden || !bar || !fill) return undefined;
+  const trackWidth = bar.getBoundingClientRect().width;
+  return {
+    text: headerUsage.textContent,
+    fillPercent: trackWidth > 0 ? (fill.getBoundingClientRect().width / trackWidth) * 100 : 0,
+    trackColor: getComputedStyle(bar).backgroundColor,
+    fillColor: getComputedStyle(fill).backgroundColor,
   };
 }
 
@@ -1651,9 +2108,62 @@ function renderedSuggestions(): RenderedSuggestions | undefined {
   };
 }
 
+/** A file card's `send_file` preview (#241), for tests. */
+function renderedPreview(
+  card: HTMLElement,
+): Pick<
+  RenderedFileCard,
+  'preview' | 'previewText' | 'previewMore' | 'previewHtml' | 'previewColor' | 'previewContained'
+> {
+  if (card.querySelector('img.file-preview-image')) return { preview: 'image' };
+  const el = card.querySelector<HTMLElement>('.file-preview');
+  if (!el) return {};
+  const more = card.querySelector('[data-action="file-preview-more"]') !== null;
+  // An HTML preview (#243) renders in a shadow root.
+  const shadow = el.querySelector('.html-preview')?.shadowRoot;
+  const root = shadow?.querySelector('.html-body');
+  if (shadow && root) {
+    return {
+      preview: el.dataset['preview'] ?? '',
+      previewText: root.textContent,
+      previewMore: more,
+      previewHtml: root.outerHTML,
+      previewColor: getComputedStyle(root).color,
+      previewContained: previewContained(el.querySelector('.html-preview')),
+    };
+  }
+  return { preview: el.dataset['preview'] ?? '', previewText: el.textContent, previewMore: more };
+}
+
+/**
+ * Whether an HTML preview stays inside its host (#243): the host keeps the chat's clipping (in flow, painting
+ * contained, overflow hidden), whatever the page's CSS says, so nothing the page draws can cover the chat.
+ */
+function previewContained(host: Element | null): boolean {
+  if (!host) return false;
+  const style = getComputedStyle(host);
+  return (
+    style.position === 'relative' && style.contain.includes('paint') && style.overflow === 'hidden'
+  );
+}
+
+/** Test mode (#293): a thought's collapsed line and bulb. */
+function renderedThought(el: HTMLElement): RenderedItem['thought'] {
+  const bulb = el.querySelector<HTMLElement>('.thought-bulb');
+  return {
+    label: el.querySelector('.thought-label')?.textContent ?? '',
+    // The class, not the computed animation: reduced motion turns that off (#293 review).
+    spinning: bulb?.classList.contains('thinking') ?? false,
+    bulbColor: bulb ? getComputedStyle(bulb).color : '',
+    labelColor: getComputedStyle(el.querySelector('.thought-label') ?? el).color,
+  };
+}
+
 /** Test mode: tell the host what is on screen. */
 function reportRendered(): void {
   if (!view?.testMode) return;
+  // A title set in this task is still native until the observer's microtask (#276): move it first.
+  tooltips.flush();
   post({
     type: 'rendered',
     items: order.flatMap((id) => {
@@ -1673,11 +2183,23 @@ function reportRendered(): void {
                     false)
                   : el.dataset['kind'] === 'elicitation'
                     ? el.querySelector<HTMLDetailsElement>('.elicitation-qa')?.open
-                    : undefined,
-              oneLine: el.dataset['kind'] === 'tool' ? summaryOneLine(el) : undefined,
+                    : el.dataset['kind'] === 'permission'
+                      ? el.querySelector<HTMLDetailsElement>(':scope > .card > details')?.open
+                      : el.dataset['kind'] === 'sessionMessage'
+                        ? el.querySelector<HTMLDetailsElement>(':scope > .card > details')?.open
+                        : el.dataset['kind'] === 'user'
+                          ? el.querySelector<HTMLDetailsElement>('.prompt-fold')?.open
+                          : undefined,
+              oneLine:
+                el.dataset['kind'] === 'tool' || el.dataset['kind'] === 'permission'
+                  ? summaryOneLine(el)
+                  : undefined,
               cardStyle: cardStyle(el),
+              permissionFit: el.dataset['kind'] === 'permission' ? permissionFit(el) : undefined,
+              findings: renderedFindings(el),
+              thought: el.dataset['kind'] === 'thought' ? renderedThought(el) : undefined,
               hidden:
-                el.dataset['kind'] === 'tool'
+                el.dataset['kind'] === 'tool' || el.dataset['kind'] === 'permission'
                   ? el.classList.contains('tool-hidden')
                   : el.dataset['kind'] === 'walkthrough' || el.dataset['kind'] === 'plan'
                     ? el.hidden === true
@@ -1690,11 +2212,13 @@ function reportRendered(): void {
     composerVisible: !composer.hidden,
     composerEnabled: !input.disabled,
     queued: view.composer.queued.map((q) => q.text),
+    promptSuggestion: promptSuggestionText,
     banner: banner.hidden ? '' : banner.textContent,
     // Full label and value, as the Sessions panel shows them (the row shows the short label).
     settings: [...header.querySelectorAll<HTMLElement>('.setting')].map(
       (el) => `${el.dataset['setting'] ?? ''}: ${el.dataset['value'] ?? ''}`,
     ),
+    usage: renderedUsage(),
     theme: renderedTheme(),
     toolGroups: renderedToolGroups(),
     toolToggle: renderedToggle('toggle-tool-calls'),
@@ -1706,6 +2230,7 @@ function reportRendered(): void {
     suggestions: renderedSuggestions(),
     input: input.value,
     inputFocused: document.activeElement === input,
+    inputCaret: input.selectionStart,
     inputHint: ghost.hidden ? '' : (ghost.lastElementChild?.textContent ?? ''),
     attachments: attachments.map((a) => a.label),
     composerNotice: notice.hidden ? '' : notice.textContent,
@@ -1715,7 +2240,29 @@ function reportRendered(): void {
       thumbnails: chips.querySelectorAll('img.chip-thumb').length,
       stored: imageData.size,
     },
+    fileCards: [...list.querySelectorAll<HTMLElement>('.file-card')].map((card) => ({
+      name: card.querySelector('.file-card-name')?.textContent ?? '',
+      source: card.dataset['fileSource'] ?? '',
+      itemId: card.dataset['itemId'] ?? '',
+      index: Number(card.dataset['fileIndex']),
+      ref: card.dataset['fileRef'] ?? '',
+      flags: [...card.querySelectorAll('.file-card-flag')].map((f) => f.textContent.trim()),
+      actions: [...card.querySelectorAll<HTMLElement>('.file-card-actions button')].map(
+        (b) => b.dataset['action'] ?? '',
+      ),
+      thumbnail: card.querySelector('img.inline-image') !== null,
+      audio: card.querySelector('audio.file-card-audio[src^="data:audio/"]') !== null,
+      ...renderedPreview(card),
+    })),
     untitledButtons: untitledButtons(document),
+    findingState: [
+      ...new Set([
+        ...ctx.findingControls.keys(),
+        ...ctx.selectedFindings.keys(),
+        ...ctx.fixPending,
+        ...findingAnswers.keys(),
+      ]),
+    ],
     markdown: renderedMarkdown(),
     scroll: {
       pinned: pin.pinned,
@@ -1778,8 +2325,14 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       if (!view?.testMode) return;
       const target = document.querySelector(msg.selector);
       if (!(target instanceof HTMLElement)) return; // not rendered yet: the host re-sends it
-      target.click();
+      if (msg.detail === undefined) target.click();
+      else
+        target.dispatchEvent(
+          new MouseEvent('click', { bubbles: true, cancelable: true, detail: msg.detail }),
+        );
       post({ type: 'testAck', seq: msg.seq });
+      // A click may change only state (a ticked checkbox, #164) that no update or resize reports.
+      requestAnimationFrame(reportRendered);
       return;
     }
     case 'testInput':
@@ -1801,9 +2354,12 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       input.dispatchEvent(
         new KeyboardEvent('keydown', {
           key: msg.key,
+          ...(msg.code ? { code: msg.code } : {}),
           shiftKey: msg.shift === true,
-          metaKey: msg.mod === true,
-          ctrlKey: msg.mod === true,
+          altKey: msg.alt === true,
+          // The platform's modifier only, as a real keyboard sends it (#145: Shift+Cmd/Ctrl+V tells them apart).
+          metaKey: msg.mod === true && MAC,
+          ctrlKey: msg.mod === true && !MAC,
           bubbles: true,
           cancelable: true,
         }),
@@ -1828,6 +2384,7 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       for (const f of msg.files ?? [])
         data.items.add(new File([fromBase64(f.data, f.mimeType)], f.name, { type: f.mimeType }));
       if (msg.type === 'testPaste') {
+        for (const [type, value] of Object.entries(msg.data ?? {})) data.setData(type, value);
         input.dispatchEvent(
           new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }),
         );
@@ -1867,17 +2424,18 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       list.scrollTop = list.scrollHeight;
       reportRendered();
       return;
-    case 'update':
+    case 'update': {
       view = msg.view;
-      upsertItems(msg.items);
+      const fresh = upsertItems(msg.items);
       applyOrder(msg.order ?? order);
       applyToolVisibility();
-      applyCardVisibility();
+      applyCardVisibility(fresh);
       renderHeader(msg.view);
       renderComposer(msg.view);
       followBottom();
       reportRendered();
       return;
+    }
     case 'attachments':
       attachments = msg.attachments;
       renderChips();
@@ -1903,6 +2461,16 @@ window.addEventListener('message', (event: MessageEvent<HostMessage>) => {
       return;
     case 'setInput':
       setInput(msg.text, msg.onlyIfEmpty);
+      return;
+    case 'findingsSent':
+      if (view?.testMode) findingAnswers.set(msg.itemId, (findingAnswers.get(msg.itemId) ?? 0) + 1);
+      ctx.fixPending.delete(msg.itemId);
+      {
+        const controls = ctx.findingControls.get(msg.itemId);
+        if (controls) controls.sent(msg.sent);
+        else if (msg.sent) ctx.selectedFindings.delete(msg.itemId);
+      }
+      reportRendered();
       return;
     case 'promptNotUsed':
       // Only while the input still asks for a prompt: anything typed meanwhile is left alone.

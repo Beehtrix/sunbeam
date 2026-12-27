@@ -3,6 +3,7 @@ import { type Logger } from '../../util/logger';
 import { type InternalEvent, type ToolCallPatch } from '../events';
 import { type MessageRole } from '../types';
 import {
+  blocksPlainText,
   blocksText,
   cancelAllowed,
   isRecord,
@@ -54,6 +55,20 @@ function toolCallPatch(u: Raw): ToolCallPatch {
   return patch;
 }
 
+/**
+ * #88: each suggestion's `prompt` content as composer text (resource links become file links, like sent prompts).
+ * Malformed or blank entries are dropped, and so are duplicates.
+ */
+function normalizeSuggestions(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const texts = raw.flatMap((s: unknown) => {
+    if (!isRecord(s)) return [];
+    const text = blocksPlainText(s['prompt']).trim();
+    return text ? [text] : [];
+  });
+  return [...new Set(texts)];
+}
+
 /** Mappings identical in v1 and v2. Returns undefined for variants it does not handle. */
 function adaptShared(u: Raw, logger: Logger): InternalEvent[] | undefined {
   const variant = u['sessionUpdate'] as string;
@@ -86,6 +101,10 @@ function adaptShared(u: Raw, logger: Logger): InternalEvent[] | undefined {
       ];
     case 'available_commands_update':
       return [{ type: 'CommandsChanged', commands: normalizeCommands(u['availableCommands']) }];
+    case 'prompt_suggestions_update':
+      return [
+        { type: 'PromptSuggestionsReplaced', suggestions: normalizeSuggestions(u['suggestions']) },
+      ];
     case 'session_info_update':
       return [
         { type: 'TitleChanged', title: patchStr(u['title']), updatedAt: patchStr(u['updatedAt']) },
@@ -114,7 +133,8 @@ function adaptShared(u: Raw, logger: Logger): InternalEvent[] | undefined {
     }
     case 'session_message':
     case 'session_message_chunk': {
-      const { text } = blocksText(u['content']);
+      // Text only: files are written in as links (#187).
+      const text = blocksPlainText(u['content']);
       return [
         {
           type: 'SessionMessage',
@@ -149,7 +169,7 @@ function adaptShared(u: Raw, logger: Logger): InternalEvent[] | undefined {
         {
           type: 'CompactionSummaryChunk',
           compactionId: str(u['compactionId']) ?? '',
-          text: typeof u['text'] === 'string' ? u['text'] : blocksText(u['content']).text,
+          text: typeof u['text'] === 'string' ? u['text'] : blocksPlainText(u['content']),
         },
       ];
     case 'terminal_update': {

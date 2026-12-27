@@ -58,11 +58,18 @@ export interface AcpConnectionOptions {
   /** Request ACP v2 (setting `experimental.protocolV2`); falls back to v1 when the agent selects v1. */
   preferV2: boolean;
   clientInfo: { name: string; title: string; version: string };
+  /** #88: advertise prompt suggestion support (setting `chat.promptSuggestions`); default off. */
+  promptSuggestions?: boolean | undefined;
   trafficLog: TrafficLog;
   files: FileAccess;
   broker: () => InteractionBroker;
   logger: Logger;
   authHandler?: AuthHandler | undefined;
+  /**
+   * #212: ends the start (and the agent process, also while it initializes) when aborted; `start` then rejects.
+   * A connection that started is not affected.
+   */
+  signal?: AbortSignal | undefined;
 }
 
 interface SessionEntry extends SessionRoots {
@@ -116,18 +123,33 @@ export class AcpConnection {
 
   /** Spawns the agent and initializes it (negotiating v2 → v1 when requested). */
   static async start(options: AcpConnectionOptions): Promise<AcpConnection> {
+    const { signal } = options;
+    if (signal?.aborted) throw new Error('Connection cancelled');
     const c = new AcpConnection(options);
+    // Aborting kills the process, so an `initialize` that never answers ends too (the early-exit race rejects).
+    const abort = () => {
+      c.dispose();
+    };
+    signal?.addEventListener('abort', abort, { once: true });
     try {
       await c.connect(options.preferV2 ? 2 : 1);
+      if (signal?.aborted) throw new Error('Connection cancelled');
     } catch (err) {
-      c.options.trafficLog.note(`Connection failed: ${errorMessage(err)}`, 'error');
+      c.options.trafficLog.note(
+        `Connection failed: ${signal?.aborted ? 'cancelled' : errorMessage(err)}`,
+        'error',
+      );
       c.dispose();
-      throw err;
+      throw signal?.aborted ? new Error('Connection cancelled') : err;
+    } finally {
+      signal?.removeEventListener('abort', abort);
     }
     return c;
   }
 
   private async connect(version: ProtocolVersion): Promise<void> {
+    // Disposed while starting (cancelled, #212): never spawn again (e.g. the v2 → v1 retry).
+    if (this.disposed) throw new Error('Connection cancelled');
     const log = this.options.trafficLog;
     const { launch, processCwd } = this.options;
     log.note(
@@ -141,6 +163,7 @@ export class AcpConnection {
       bytes: proc.bytes,
       services: this.handlers,
       clientInfo: this.options.clientInfo,
+      promptSuggestions: this.options.promptSuggestions === true,
       onUpdate: (e: SessionUpdateEvent) => {
         this.handleUpdate(e);
       },
@@ -485,15 +508,23 @@ export class AcpConnection {
   /** Graceful shutdown: `session/close` for each top-level session when supported, then kill the process. */
   async shutdown(): Promise<void> {
     if (this.isConnected && this.capabilities.closeSession) {
+      const timers: ReturnType<typeof setTimeout>[] = [];
       const closes = this.sessionIds.map((id) =>
         Promise.race([
           this.driver()
             .closeSession(id)
             .catch(() => undefined),
-          new Promise((r) => setTimeout(r, CLOSE_TIMEOUT_MS)),
+          new Promise((r) => {
+            timers.push(setTimeout(r, CLOSE_TIMEOUT_MS));
+          }),
         ]),
       );
-      await Promise.all(closes);
+      try {
+        await Promise.all(closes);
+      } finally {
+        // An answered close must not leave its timeout armed (it kept the process alive for 2 s; #196).
+        for (const t of timers) clearTimeout(t);
+      }
     }
     this.dispose();
   }
@@ -505,6 +536,28 @@ export class AcpConnection {
       // already closed
     }
     this.process?.kill();
+  }
+
+  /**
+   * #213: resolves once the agent process has exited (its stdio closed), or after `timeoutMs`. True when it exited
+   * (also when it never started). For callers that touch the agent's files after `dispose`.
+   */
+  async waitForExit(timeoutMs: number): Promise<boolean> {
+    const proc = this.process;
+    if (!proc) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        proc.exited.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => {
+            resolve(false);
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** Kills the agent process immediately. */

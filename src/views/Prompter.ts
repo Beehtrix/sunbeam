@@ -25,6 +25,10 @@ export interface Prompter {
   browseFolder(title: string): Promise<string | undefined>;
   /** File dialog opening in `defaultDir` (#131). */
   browseFile(title: string, defaultDir: string): Promise<string | undefined>;
+  /** Save dialog starting at `defaultPath` (#187); it asks before replacing a file. Undefined when cancelled. */
+  saveFile(title: string, defaultPath: string): Promise<string | undefined>;
+  /** Hands a local file to the system's default app (#189, #188: video and audio VS Code cannot play). */
+  openInDefaultApp(file: string): Promise<void>;
   /**
    * A QuickPick whose items `results` computes from the typed text, as the user types (#77). Undefined when
    * cancelled.
@@ -111,6 +115,21 @@ export class VscodePrompter implements Prompter {
       openLabel: 'Choose',
     });
     return uris?.[0]?.fsPath;
+  }
+
+  async saveFile(title: string, defaultPath: string): Promise<string | undefined> {
+    const uri = await vscode.window.showSaveDialog({
+      title,
+      defaultUri: vscode.Uri.file(defaultPath),
+      saveLabel: 'Save',
+    });
+    return uri?.fsPath;
+  }
+
+  async openInDefaultApp(file: string): Promise<void> {
+    // `false` when the system could not open it (#188 review): thrown, so the file action reports it.
+    if (!(await vscode.env.openExternal(vscode.Uri.file(file))))
+      throw new Error('the system has no app that opens it');
   }
 
   search(options: {

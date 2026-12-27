@@ -11,7 +11,7 @@ export type SettingsScope = 'user' | 'workspace';
 export interface HarnessView {
   id: string;
   name: string;
-  /** Built-in harnesses (ACP Registry or local CLI) can be configured but not removed. */
+  /** Built-in harnesses (overview D3) can be configured but not removed; registry harnesses (#160) can. */
   builtin: boolean;
   /** How it launches now, or why it cannot. */
   command?: string | undefined;
@@ -27,6 +27,8 @@ export interface ConfigControlPort {
   mcpServers(scope: SettingsScope): unknown;
   /** Writes `sunbeam.mcpServers` in `scope`; undefined removes the value. */
   writeMcpServers(scope: SettingsScope, value: Record<string, unknown> | undefined): Promise<void>;
+  /** #159: the raw managed MCP servers (kept in `globalState`); the tools only read them. */
+  managedServers(): unknown;
   /** The raw `sunbeam.harnesses` value set in `scope`. */
   harnessSettings(scope: SettingsScope): unknown;
   /** Writes `sunbeam.harnesses` in user settings (agents never write the workspace list; decision on #158). */

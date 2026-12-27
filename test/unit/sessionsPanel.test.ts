@@ -181,6 +181,66 @@ suite('session presentation', () => {
     assert.equal(sessionDescription(s, 'Codex CLI'), 'archived · Codex CLI · Opus (Anthropic)');
   });
 
+  test('speed tag (#88): the faster value on the row, nothing when off or slowest', () => {
+    const store = storeWith('s');
+    const s = store.getSession('s')!;
+    const speed = (option: Record<string, unknown>) => {
+      store.apply('s', [
+        {
+          type: 'ConfigOptionsReplaced',
+          options: options([MODEL, { name: 'Speed', category: 'speed', ...option }]),
+        },
+      ]);
+    };
+    store.apply('s', [{ type: 'ConfigOptionsReplaced', options: options([MODEL]) }]);
+    assert.equal(sessionDescription(s, 'Codex'), 'Codex · Opus (Anthropic)', 'no speed option');
+    const codex = (currentValue: string) => {
+      speed({
+        id: 'fast-mode',
+        type: 'select',
+        currentValue,
+        options: [
+          { value: 'off', name: 'Off' },
+          { value: 'fast', name: 'Fast' },
+          { value: 'ultrafast', name: 'Ultrafast' },
+        ],
+      });
+    };
+    codex('off');
+    assert.equal(sessionDescription(s, 'Codex'), 'Codex · Opus (Anthropic)', 'off');
+    codex('ultrafast');
+    assert.equal(sessionDescription(s, 'Codex'), 'Codex · Opus (Anthropic) · Ultrafast');
+    speed({
+      id: 'tier',
+      type: 'select',
+      currentValue: 'standard',
+      options: [
+        { value: 'standard', name: 'Standard' },
+        { value: 'priority', name: 'Priority' },
+      ],
+    });
+    assert.equal(sessionDescription(s, 'Codex'), 'Codex · Opus (Anthropic)', 'the slowest choice');
+    const onOff = (currentValue: string) => {
+      speed({
+        id: 'fast',
+        type: 'select',
+        currentValue,
+        options: [
+          { value: 'off', name: 'Off' },
+          { value: 'on', name: 'On' },
+        ],
+      });
+    };
+    onOff('off');
+    assert.equal(sessionDescription(s, 'Claude'), 'Claude · Opus (Anthropic)', 'select off');
+    onOff('on');
+    assert.equal(sessionDescription(s, 'Claude'), 'Claude · Opus (Anthropic) · Fast', 'select on');
+    speed({ id: 'fast', type: 'boolean', currentValue: false });
+    assert.equal(sessionDescription(s, 'Claude'), 'Claude · Opus (Anthropic)', 'boolean off');
+    speed({ id: 'fast', type: 'boolean', currentValue: true });
+    assert.equal(sessionDescription(s, 'Claude'), 'Claude · Opus (Anthropic) · Fast', 'boolean on');
+  });
+
   test('stored records from before #102 with `pinned: true` load and show no pin', () => {
     const store = new SessionStore({ logger, debounceMs: 1 });
     // Older versions persisted `pinned`; records are read as untrusted data and the field is ignored.
@@ -270,7 +330,11 @@ suite('session presentation', () => {
     );
     assert.equal(row('model')?.contextValue, 'sunbeam.field.model effort');
     assert.match(row('model')?.tooltip ?? '', /^Model: Opus[\s\S]*\nEffort: Default$/);
-    assert.equal(sessionDescription(s, 'Mock'), 'Mock · Opus (Default)', 'effort in the row too');
+    assert.equal(
+      sessionDescription(s, 'Mock'),
+      'Mock · Opus (Default) · Fast',
+      'effort and speed (#88) in the row too',
+    );
     assert.deepEqual(
       otherSettings(s).map((o) => o.option.name),
       ['Fast', 'X'],
@@ -279,9 +343,20 @@ suite('session presentation', () => {
     assert.equal(row('other')?.description, '2');
     const tooltip = sessionTooltipLines(store, s, 'Mock', 'en-US');
     assert.deepEqual(tooltip[1], ['Session ID', 's'], 'the ID stays in the tooltip');
+    // Delegate and temporary sessions (#203): read-only rows, no Change Effort….
+    assert.deepEqual(
+      fieldRows(s, 'en-US', undefined, true).map((r) => r.contextValue),
+      [
+        'sunbeam.readOnlyField.cwd',
+        'sunbeam.readOnlyField.model',
+        'sunbeam.readOnlyField.mode',
+        'sunbeam.readOnlyField.usage',
+        'sunbeam.readOnlyField.other',
+      ],
+    );
   });
 
-  test('subagent field rows (#103): own settings, inherited cwd and quota, read-only', () => {
+  test('subagent field rows (#103): own settings, inherited cwd, read-only', () => {
     const store = storeWith('p');
     store.apply('p', [
       { type: 'SubagentUpsert', childId: 'c', patch: { title: 'Child' } },
@@ -293,26 +368,18 @@ suite('session presentation', () => {
       { type: 'ConfigOptionsReplaced', options: options([MODEL]) },
       { type: 'UsageChanged', used: 2000, size: 10_000, cost: null },
     ]);
-    store.setQuota('p', {
-      receivedAt: Date.now(),
-      pools: [
-        { poolId: 'plan', meters: [{ meterId: '5h', label: '5-hour limit', usedPercent: 10 }] },
-      ],
-    });
     const rows = fieldRows(child, 'en-US', {
       cwd: '/work/p',
       additionalDirectories: ['/extra'],
-      quota: store.getSession('p')?.quota,
     });
     assert.deepEqual(
       rows.map((r) => [r.field, r.label, r.contextValue]),
       [
-        ['cwd', '/work/p', 'sunbeam.subagentField.cwd'],
-        ['model', 'Opus (Anthropic)', 'sunbeam.subagentField.model'],
-        ['usage', '2k / 10k (20%) · —', 'sunbeam.subagentField.usage'],
-        ['limits', 'Account Limits', 'sunbeam.subagentField.limits'],
+        ['cwd', '/work/p', 'sunbeam.readOnlyField.cwd'],
+        ['model', 'Opus (Anthropic)', 'sunbeam.readOnlyField.model'],
+        ['usage', '2k / 10k (20%) · —', 'sunbeam.readOnlyField.usage'],
       ],
-      'no sunbeam.field.* context values, so no Change… menus',
+      'read-only context values (no sunbeam.field.*), so no Change… menus',
     );
     assert.match(rows[0]?.tooltip ?? '', /\n\/extra$/, 'inherited additional directories');
     store.apply('p', [{ type: 'SubagentUpsert', childId: 'd', patch: {} }]);

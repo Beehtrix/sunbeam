@@ -1,14 +1,19 @@
-import { createHash, randomBytes } from 'node:crypto';
-import { promises as fs } from 'node:fs';
-import os from 'node:os';
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import * as vscode from 'vscode';
 import { type LinkService } from '../links/LinkService';
-import { nextMode } from '../model/config';
+import { getConfig, nextMode } from '../model/config';
+import { type KeyValueStore } from '../model/persistence';
 import { type SessionService } from '../model/SessionService';
 import { type SessionStore } from '../model/SessionStore';
 import { type TrackingBroker } from '../model/TrackingBroker';
-import { type PromptAttachment, type QueuedPrompt, type SessionNode } from '../model/types';
+import {
+  type PromptAttachment,
+  type QueuedPrompt,
+  type TurnScope,
+  type SessionNode,
+  userDriven,
+} from '../model/types';
 import { type TranscriptTarget } from '../model/transcriptSearch';
 import { errorMessage, type Logger } from '../util/logger';
 import { LatestRequest } from '../util/latest';
@@ -21,17 +26,33 @@ import {
   delegationOf,
   nodeTitle,
   reviewFinding,
+  fileCardSource,
+  reviewFindings,
   walkthroughFile,
   titleLink,
   type ChatContext,
 } from './chatPresentation';
-import { fixPrompt } from './reviewFindings';
+import {
+  findingFingerprint,
+  fixFindingsPrompt,
+  fixFindingsTitle,
+  fixPrompt,
+  requestedFindings,
+} from './reviewFindings';
 import { FileExistenceCache, isFileInRoots } from './fileExistence';
+import {
+  DEFAULT_INLINE_LIMIT_MB,
+  disposeEmbeddedFiles,
+  FileFactsCache,
+  writeChatImage,
+} from './fileCards';
+import { runFileAction } from './fileActions';
+import { type Prompter } from '../views/Prompter';
 import { type PromptTarget } from './promptEditor';
+import { VscodeSerializedTabs } from './vscodeSerializedTabs';
 import { isString, parseWebviewMessage } from './webviewMessages';
 import { imageAttachmentProblem, imagesNotRestoredNotice } from './imageAttachments';
 import {
-  extensionForMime,
   imageDataUri,
   imageMimeForName,
   MAX_IMAGE_FILE_BYTES,
@@ -42,16 +63,19 @@ import {
 import {
   type AttachmentView,
   type ChatItem,
+  type CommitteeButton,
   type ComposerPrompt,
   type HostMessage,
   type RenderedComposer,
   type RenderedImages,
+  type RenderedFileCard,
   type RenderedItem,
   type RenderedMarkdown,
   type RenderedScroll,
   type RenderedSuggestions,
   type RenderedTheme,
   type RenderedToolGroup,
+  type RenderedUsage,
   type RenderedButton,
   type TestFile,
   type RenderedHeaderToggle,
@@ -60,9 +84,17 @@ import {
 } from './webview/protocol';
 
 export const CHAT_VIEW_TYPE = 'sunbeam.chat';
+/** workspaceState key for open chat tabs (#281: identify un-deserialized background tabs after reload). */
+export const OPEN_CHAT_TABS_KEY = 'sunbeam.openChatTabs';
+/** workspaceState key for unsent chat composer drafts mirrored from webviews (#281). */
+export const CHAT_DRAFTS_KEY = 'sunbeam.chatDrafts';
 const SHOW_TOOL_CALLS = 'chat.showToolCalls';
+/** File cards' inline limit in MB (#187). */
+const INLINE_CONTENT_LIMIT = 'chat.inlineContentLimit';
 const SHOW_WALKTHROUGHS = 'chat.showWalkthroughs';
 const SHOW_PLANS = 'chat.showPlans';
+/** #88: show agents' follow-up prompt suggestions (also decides the capability new connections advertise). */
+const PROMPT_SUGGESTIONS = 'chat.promptSuggestions';
 /** The chat settings the header toggles (#81, #120); every open chat follows them at once. */
 const CHAT_TOGGLES = [SHOW_TOOL_CALLS, SHOW_WALKTHROUGHS, SHOW_PLANS];
 
@@ -109,6 +141,8 @@ export interface OpenChatOptions {
   /** Scroll to this transcript entry (#77: a search result), also once a history replay brings it back. */
   scrollToItem?: TranscriptTarget | undefined;
   preserveFocus?: boolean | undefined;
+  /** Editor group to open the tab in when creating a new panel (#281). */
+  viewColumn?: vscode.ViewColumn | undefined;
 }
 
 /**
@@ -134,12 +168,17 @@ export interface ChatPanelDeps {
   links: LinkService;
   log: Logger;
   extensionUri: vscode.Uri;
+  /** Dialogs for file cards (#187): Save As and opening a file outside the session's folders. */
+  prompter: () => Prompter;
   harnessDisplayName(harnessId: string): string | undefined;
   /**
    * The chat tab icon for a harness (overview §6.3), from files cached on disk; undefined keeps the default.
    * `onDidChangeHarnesses` re-applies it to open tabs (the registry may load after the tabs were restored).
    */
-  tabIcon?(harnessId: string): Promise<TabIcon | undefined>;
+  tabIcon?(
+    harnessId: string,
+    options?: { archived?: boolean | undefined },
+  ): Promise<TabIcon | undefined>;
   onDidChangeHarnesses?: vscode.Event<void> | undefined;
   /** Shows the node in the Sessions and Session Info panels. */
   focusInfo(nodeId: string): void;
@@ -152,23 +191,83 @@ export interface ChatPanelDeps {
   editPrompt?(sessionId: string, text: string): Promise<void>;
   /** The composer's mic button (#89, #128): starts the OS dictation; the webview has focused the input. */
   dictate?(): Promise<void>;
-  /** The composer's Review button (#82): asks which review to run on this session. */
+  /**
+   * `@browser` (#71): whether the `@` picker offers a browser page, and the page's attachments (screenshot, title,
+   * URL, console errors); undefined when cancelled.
+   */
+  browserUsable?(): boolean;
+  browserAttachments?(sessionId: string): Promise<PromptAttachment[] | undefined>;
+  /** The composer's Review button (#82): Review branch on this session (#248). */
   review?(sessionId: string): Promise<void>;
-  /** The Prompt Library prompts the composer offers after `//` (#131), and when they change. */
-  prompts?(): ComposerPrompt[];
+  /** The composer's Review Branch Committee button (#248). */
+  reviewCommittee?(sessionId: string): Promise<void>;
+  /** #248: the committee button's state for a session; without it, disabled. */
+  committeeButton?(sessionId: string): CommitteeButton;
+  /**
+   * The composer's Reset button (#180): a new session takes this one's place; the draft (text and attachments)
+   * goes to the new session's composer. `attachments` is read once the new session is up: IDE actions may add some
+   * while it starts (the composer itself is disabled meanwhile).
+   */
+  resetSession?(
+    sessionId: string,
+    draft: { text: string; attachments: () => PromptAttachment[] },
+  ): Promise<void>;
+  /** The Prompt Library prompts the composer offers after `//` (#131) in a session, and when they change. */
+  prompts?(sessionId: string): ComposerPrompt[];
   onDidChangePrompts?: vscode.Event<void> | undefined;
   /** A prompt's text for the session, its variables filled; undefined when cancelled or impossible (#131). */
   usePrompt?(sessionId: string, promptId: string): Promise<string | undefined>;
+  /**
+   * #248: what the turn of a prompt sent with `text` carries (the committee's cap allowance), for every send: the
+   * `//` list, a prompt inserted from it and sent by hand, the slash-command fallback.
+   */
+  turnFor?(sessionId: string, text: string): TurnScope | undefined;
+  /**
+   * The slash-command fallback (#223): the library prompt's text for a `/command` the agent does not offer;
+   * undefined to send `text` as typed; `cancelled` when the prompt's question was cancelled (nothing is sent).
+   */
+  slashFallback?(
+    sessionId: string,
+    text: string,
+  ): Promise<{ text: string; title?: string | undefined } | 'cancelled' | undefined>;
   /** Cancels a temporary session's run (#134), by run id: the card's Cancel. */
   cancelTemporary?(runId: string): Promise<void>;
+  /** Persists open chat tab layout so un-deserialized background tabs are not duplicated after reload (#281). */
+  workspaceState?: KeyValueStore | undefined;
   /** Integration tests: webviews report what they render and accept `test*` messages. */
   testMode?: boolean | undefined;
 }
+
+/** Runs `start` after the session's earlier sends have started; resolves when its own turn is done (#223). */
+type SendInOrder = (
+  sessionId: string,
+  start: () => Promise<{ done: Promise<void> } | undefined>,
+) => Promise<void>;
 
 interface TabIcon {
   light: vscode.Uri;
   dark: vscode.Uri;
 }
+
+/** #248: settings the Review Branch Committee button depends on (its presets, delegation, the harnesses). */
+const COMMITTEE_SETTINGS = ['reviewPresets', 'mcp.delegation', 'harnesses'];
+
+/** Messages that prompt or reconfigure the session: refused for temporary and delegate sessions (#134, #29). */
+const USER_DRIVEN_ONLY: ReadonlySet<WebviewMessage['type']> = new Set<WebviewMessage['type']>([
+  'send',
+  'usePrompt',
+  'editPrompt',
+  'review',
+  'reviewCommittee',
+  'resetSession',
+  'fixFinding',
+  'fixFindings',
+  'applySetting',
+  'cycleMode',
+  'changeSetting',
+  'reconnect',
+  'archive',
+]);
 
 export interface RenderedChat {
   items: RenderedItem[];
@@ -177,13 +276,16 @@ export interface RenderedChat {
   composerEnabled: boolean;
   /** Text of the queued prompts, oldest first. */
   queued: string[];
+  /** #291: the agent's suggestion shown as grey text in the empty input; '' when none. */
+  promptSuggestion: string;
   banner: string;
   scroll: RenderedScroll;
   /** Header settings as `Label: value` (#37). */
   settings: string[];
   theme: RenderedTheme;
-  /** Hidden tool calls' lines and the header toggle (#81). */
+  /** The tool calls' lines (#81, #233). */
   toolGroups: RenderedToolGroup[];
+  /** The header's tool calls toggle (#81, #231). */
   toolToggle?: RenderedHeaderToggle | undefined;
   /** The header's walkthrough toggle (#120). */
   walkthroughToggle?: RenderedHeaderToggle | undefined;
@@ -200,15 +302,23 @@ export interface RenderedChat {
   input: string;
   /** The composer's input has the focus (#128). */
   inputFocused: boolean;
+  /** The caret's offset in the input (#291). */
+  inputCaret: number;
   inputHint: string;
   /** Attachment chip labels (#62). */
   attachments: string[];
   /** The notice under the composer (#59; empty when none). */
   composerNotice?: string | undefined;
+  /** The header's context usage bar; undefined when hidden. */
+  usage?: RenderedUsage | undefined;
   /** Inline images and placeholders (#59). */
   images?: RenderedImages | undefined;
+  /** File cards (#187), in transcript order. */
+  fileCards?: RenderedFileCard[] | undefined;
   /** Buttons without a hover tooltip (#108); should be empty. */
   untitledButtons: string[];
+  /** Item ids the webview keeps review state for (#164); only items in the chat. */
+  findingState: string[];
   /** Highlighting, math, Mermaid and CSP violations (#69). */
   markdown?: RenderedMarkdown | undefined;
 }
@@ -225,6 +335,8 @@ export function chatHtml(webview: vscode.Webview, dist: vscode.Uri, nonce: strin
     `style-src ${webview.cspSource} 'nonce-${nonce}'`,
     `font-src ${webview.cspSource}`,
     `img-src ${webview.cspSource} data:`,
+    // Inline audio players on file cards (#188): `data:` URIs of accepted audio types only.
+    'media-src data:',
   ].join('; ');
   return `<!DOCTYPE html>
 <html lang="en">
@@ -264,6 +376,8 @@ class ChatPanel implements vscode.Disposable {
   private readonly testMessages = new Map<number, HostMessage>();
   private testSeq = 0;
   private readonly disposables: { dispose(): void }[] = [];
+  /** Closed, or replaced by a tab for another session (#178): nothing is posted any more. */
+  private disposed = false;
 
   constructor(
     readonly sessionId: string,
@@ -272,6 +386,15 @@ class ChatPanel implements vscode.Disposable {
     private readonly ctx: ChatContext,
     private readonly openChat: (sessionId: string) => void,
     private readonly onDispose: () => void,
+    /** The session's send order, shared with sends made while the session has no chat tab (#223). */
+    private readonly sendInOrder: SendInOrder,
+    /**
+     * Files (`<itemId>/<path>`) outside the session's folders the user agreed to open (#187, #210); kept by the
+     * manager, so closing and reopening the tab does not ask again (item ids are unique in the window).
+     */
+    private readonly confirmedOutside: Set<string> = new Set(),
+    /** Mirrors unsent composer drafts to host workspaceState (#281). */
+    private readonly onDraft: (text: string) => void = () => undefined,
   ) {
     const dist = vscode.Uri.joinPath(deps.extensionUri, 'dist');
     panel.webview.options = { enableScripts: true, localResourceRoots: [dist] };
@@ -279,14 +402,7 @@ class ChatPanel implements vscode.Disposable {
     this.updateTitle();
     this.disposables.push(
       panel.webview.onDidReceiveMessage((raw: unknown) => {
-        const msg = parseWebviewMessage(raw);
-        if (!msg) {
-          deps.log.warn(`Ignored an invalid chat webview message for ${sessionId}`);
-          return;
-        }
-        this.handle(msg).catch((err: unknown) => {
-          deps.reportError(sessionId, err);
-        });
+        void this.receive(raw);
       }),
       panel.onDidChangeViewState((e) => {
         // Hidden webviews are destroyed (no retainContextWhenHidden); they send `ready` when shown again.
@@ -307,6 +423,8 @@ class ChatPanel implements vscode.Disposable {
   }
 
   post(message: HostMessage): void {
+    // A closed tab gets nothing (a file picker can answer after it closed; #188 review).
+    if (this.disposed) return;
     // Until the (re)loaded webview says `ready`, messages are dropped: its snapshot covers them.
     if (!this.ready && message.type !== 'snapshot') return;
     void this.panel.webview.postMessage(message);
@@ -321,7 +439,7 @@ class ChatPanel implements vscode.Disposable {
   /** Test mode: a click or input, delivered once the webview has the element (re-sent after reloads). */
   sendTest(
     message:
-      | { type: 'testClick'; selector: string }
+      | { type: 'testClick'; selector: string; detail?: number | undefined }
       | { type: 'testInput'; text: string }
       | { type: 'testScroll'; to: 'top' | 'bottom' }
       | {
@@ -329,10 +447,12 @@ class ChatPanel implements vscode.Disposable {
           key: string;
           shift?: boolean | undefined;
           mod?: boolean | undefined;
+          alt?: boolean | undefined;
+          code?: string | undefined;
         }
       | { type: 'testHover'; selector: string }
       | { type: 'testWidth'; width?: number | undefined }
-      | { type: 'testPaste'; files: TestFile[] }
+      | { type: 'testPaste'; files: TestFile[]; data?: Record<string, string> | undefined }
       | { type: 'testDrop'; files?: TestFile[] | undefined; uris?: string[] | undefined },
   ): void {
     const seq = ++this.testSeq;
@@ -347,11 +467,12 @@ class ChatPanel implements vscode.Disposable {
     this.rendered = undefined;
   }
 
-  /** Calls `onActive` whenever this tab becomes the active editor. */
-  trackActive(onActive: () => void): void {
+  /** Calls `onActive` when this tab becomes active and `onVisible` whenever it becomes visible (#281). */
+  trackViewState(onActive: () => void, onVisible: () => void): void {
     this.disposables.push(
       this.panel.onDidChangeViewState((e) => {
         if (e.webviewPanel.active) onActive();
+        if (e.webviewPanel.visible) onVisible();
       }),
     );
   }
@@ -362,7 +483,7 @@ class ChatPanel implements vscode.Disposable {
   }
 
   scheduleUpdate(): void {
-    if (!this.ready || this.timer) return;
+    if (!this.ready || this.timer || this.disposed) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.sendUpdate();
@@ -425,8 +546,12 @@ class ChatPanel implements vscode.Disposable {
   }
 
   private view(node: SessionNode) {
+    const view = chatView(this.ctx, node);
     return {
-      ...chatView(this.ctx, node),
+      ...view,
+      composer: chatFlag(PROMPT_SUGGESTIONS)
+        ? view.composer
+        : { ...view.composer, promptSuggestions: [] },
       showToolCalls: chatFlag(SHOW_TOOL_CALLS),
       showWalkthroughs: chatFlag(SHOW_WALKTHROUGHS),
       showPlans: chatFlag(SHOW_PLANS),
@@ -502,14 +627,61 @@ class ChatPanel implements vscode.Disposable {
    * Sends a prompt with the given (or all) attachments, like the composer's Send; with `steer`, into the running
    * turn like its Steer button (#84).
    */
-  async submit(text: string, attachmentIds?: string[], steer = false): Promise<void> {
+  async submit(
+    text: string,
+    attachmentIds?: string[],
+    steer = false,
+    options: { fallback?: boolean } = {},
+  ): Promise<void> {
+    // Taken at once, so a message sent while a slash-command fallback asks a question (#223) can't take them.
     const attachments = (attachmentIds ?? [...this.attachments.keys()])
       .map((id) => this.attachments.get(id)?.attachment)
       .filter((a): a is PromptAttachment => a !== undefined);
     this.attachments.clear();
     this.postAttachments();
-    if (steer) await this.deps.sessions.steer(this.sessionId, text, attachments);
-    else await this.deps.sessions.submit(this.sessionId, text, attachments);
+    this.onDraft('');
+    await this.sendInOrder(this.sessionId, async () => {
+      // A Prompt Library prompt picked with `//` is already resolved: its text is sent as it is (#223).
+      const resolved =
+        options.fallback === false ? { text } : await this.resolveFallback(text, attachments);
+      if (resolved === undefined) return undefined;
+      // A fallback prompt shows collapsed under its name (#231).
+      const opts = { title: resolved.title };
+      return {
+        done: steer
+          ? this.deps.sessions.steer(this.sessionId, resolved.text, attachments, opts)
+          : this.deps.sessions.submit(this.sessionId, resolved.text, attachments, {
+              ...opts,
+              turn: this.deps.turnFor?.(this.sessionId, resolved.text),
+            }),
+      };
+    });
+  }
+
+  /**
+   * The text to send for `text` (#223): the library prompt's for an unadvertised slash command, with its name
+   * (#231), else `text`; undefined when the prompt's question was cancelled, and the command and its attachments are given back.
+   */
+  private async resolveFallback(
+    text: string,
+    attachments: PromptAttachment[],
+  ): Promise<{ text: string; title?: string | undefined } | undefined> {
+    const fallback = await this.deps.slashFallback?.(this.sessionId, text);
+    if (fallback !== 'cancelled') return fallback ?? { text };
+    this.restoreDraft(text, attachments);
+    return undefined;
+  }
+
+  /**
+   * Gives back a prompt that was not sent (#223: a cancelled fallback question), keeping what was typed since: its
+   * text goes above the draft and its attachments pass the usual checks.
+   */
+  restoreDraft(text: string, attachments: PromptAttachment[]): void {
+    if (this.ready) this.restoreInput({ id: 'not-sent', text, attachments });
+    else {
+      for (const a of attachments) this.addAttachment(a);
+      this.setInput(text, true);
+    }
   }
 
   /** Puts a prompt back into the composer: its text above what is typed, its attachments as chips. */
@@ -593,8 +765,30 @@ class ChatPanel implements vscode.Disposable {
     return this.node()?.pendingRequests.some((r) => r.key === key) ?? false;
   }
 
+  /** A message from the webview (untrusted): parsed, then handled; failures are reported, never thrown. */
+  async receive(raw: unknown): Promise<void> {
+    const msg = parseWebviewMessage(raw);
+    if (!msg) {
+      this.deps.log.warn(`Ignored an invalid chat webview message for ${this.sessionId}`);
+      return;
+    }
+    try {
+      await this.handle(msg);
+    } catch (err) {
+      this.deps.reportError(this.sessionId, err);
+    }
+  }
+
   private async handle(msg: WebviewMessage): Promise<void> {
     const { deps } = this;
+    // The webview is untrusted: a read-only chat (temporary or delegate session) never prompts or reconfigures.
+    const session = deps.store.getSession(this.sessionId);
+    if (USER_DRIVEN_ONLY.has(msg.type) && session && !userDriven(session.record)) {
+      deps.log.warn(`Chat ${this.sessionId}: ${msg.type} ignored, the session is read-only`);
+      return;
+    }
+    // #180: the queue moves to the session taking this one's place; it can't be edited meanwhile.
+    if ((msg.type === 'editQueued' || msg.type === 'removeQueued') && session?.replacing) return;
     switch (msg.type) {
       case 'ready':
         this.ready = true;
@@ -614,6 +808,25 @@ class ChatPanel implements vscode.Disposable {
       case 'review':
         if (deps.store.getSession(this.sessionId) && deps.review) await deps.review(this.sessionId);
         return;
+      case 'reviewCommittee':
+        if (deps.store.getSession(this.sessionId) && deps.reviewCommittee)
+          await deps.reviewCommittee(this.sessionId);
+        return;
+      case 'resetSession':
+        try {
+          if (deps.store.getSession(this.sessionId) && deps.resetSession)
+            await deps.resetSession(this.sessionId, {
+              text: msg.draft,
+              attachments: () => [...this.attachments.values()].map((a) => a.attachment),
+            });
+        } finally {
+          // The webview froze its composer on the click: no reset (or a failed one) must leave it frozen.
+          this.scheduleUpdate();
+        }
+        return;
+      case 'draft':
+        this.onDraft(msg.text);
+        return;
       case 'usePrompt': {
         if (!deps.store.getSession(this.sessionId) || !deps.usePrompt) return;
         // Cancelled (undefined) or failed: the typed text stays and the list opens again.
@@ -625,7 +838,7 @@ class ChatPanel implements vscode.Disposable {
         }
         if (text === undefined) return;
         this.setInput(msg.send ? '' : text, false);
-        if (msg.send) await this.submit(text, msg.attachmentIds);
+        if (msg.send) await this.submit(text, msg.attachmentIds, false, { fallback: false });
         return;
       }
       case 'openFinding': {
@@ -646,7 +859,27 @@ class ChatPanel implements vscode.Disposable {
         const node = this.node();
         const found =
           node?.kind === 'session' && reviewFinding(this.ctx, node, msg.itemId, msg.index);
-        if (found) await deps.sessions.submit(this.sessionId, fixPrompt(found.finding));
+        // Only the finding the user saw: the answer may have changed under the card (#164).
+        if (found && findingFingerprint(found.finding) === msg.key)
+          await deps.sessions.submit(this.sessionId, fixPrompt(found.finding), [], {
+            title: fixFindingsTitle(1),
+          });
+        return;
+      }
+      case 'fixFindings': {
+        const node = this.node();
+        const all =
+          node?.kind === 'session' && node.connected ? reviewFindings(node, msg.itemId) : undefined;
+        // Card order, each once; a stale or forged index, or a finding that changed since it was rendered (the
+        // answer still streaming), refuses the whole request.
+        const findings = all && requestedFindings(all, msg.indices, msg.keys);
+        // Answered before the prompt runs (submit lasts the whole turn): the webview keeps its selection
+        // unless the findings were handed to the session.
+        this.post({ type: 'findingsSent', itemId: msg.itemId, sent: findings !== undefined });
+        if (findings)
+          await deps.sessions.submit(this.sessionId, fixFindingsPrompt(findings), [], {
+            title: fixFindingsTitle(findings.length),
+          });
         return;
       }
       case 'applySetting':
@@ -684,6 +917,41 @@ class ChatPanel implements vscode.Disposable {
       case 'dropUris':
         await this.attachDropped(msg.uris);
         return;
+      case 'fileAction': {
+        const node = this.node();
+        const found = node && fileCardSource(this.ctx, node, msg.itemId, msg.index, msg.ref);
+        if (!node || !found) return;
+        if (found === 'changed') {
+          // The card was replaced after it was shown (#210): act only on what the user saw.
+          deps.log.info(
+            `File card ${msg.itemId}/${String(msg.index)} changed; ${msg.action} refused`,
+          );
+          vscode.window.setStatusBarMessage('The file changed; click it again', 4000);
+          return;
+        }
+        await runFileAction(found.source, found.roots, msg.action, {
+          logger: deps.log,
+          cwd: this.ctx.store.effectiveRoots(node.id)?.cwd,
+          prompter: deps.prompter(),
+          confirmOutside: async (file) => {
+            // Asked once per item and path (#187, #210).
+            if (this.confirmedOutside.has(found.confirmKey)) return true;
+            const ok = await deps
+              .prompter()
+              .confirm(
+                `${path.basename(file)} is outside this session's folders.`,
+                `${file}\n\nThe agent sent it. Open it anyway?`,
+                'Open',
+              );
+            if (ok) this.confirmedOutside.add(found.confirmKey);
+            return ok;
+          },
+          checked: (file) => {
+            this.ctx.fileFacts?.markChecked(file);
+          },
+        });
+        return;
+      }
       case 'openImage':
         await openImage(msg.mimeType, msg.data, this.deps.log);
         return;
@@ -734,11 +1002,20 @@ class ChatPanel implements vscode.Disposable {
       case 'openInfo':
         deps.focusInfo(this.sessionId);
         return;
-      case 'changeSetting':
+      case 'changeSetting': {
         // Top-level sessions only; the host's command checks the option and the connection again.
-        if (deps.store.getSession(this.sessionId))
-          await deps.changeSetting(this.sessionId, msg.optionId);
+        const session = deps.store.getSession(this.sessionId);
+        if (!session) return;
+        // #88: the header's boolean Speed (Claude Agent's Fast mode) flips with one click instead of an On/Off
+        // QuickPick; any other option goes through the command and its checks.
+        const option = getConfig(session, 'speed')?.option;
+        if (option?.id === msg.optionId && option.type === 'boolean' && session.connected) {
+          await deps.sessions.setConfig(this.sessionId, option.id, option.currentValue !== true);
+          return;
+        }
+        await deps.changeSetting(this.sessionId, msg.optionId);
         return;
+      }
       case 'reconnect':
         if (deps.store.getSession(this.sessionId)) await deps.sessions.reconnect(this.sessionId);
         return;
@@ -921,21 +1198,52 @@ class ChatPanel implements vscode.Disposable {
   private async pickFile(): Promise<void> {
     const files = await vscode.workspace.findFiles('**/*', undefined, 5000);
     const cwd = this.deps.store.effectiveRoots(this.sessionId)?.cwd;
-    const items = files
+    type Item = vscode.QuickPickItem & { uri?: vscode.Uri; rel?: string };
+    const items: Item[] = files
       .map((uri) => {
         const label = this.relativeLabel(uri, cwd);
         return { label: path.basename(uri.fsPath), description: label, uri, rel: label };
       })
       .sort((a, b) => a.rel.localeCompare(b.rel));
-    const picked = await vscode.window.showQuickPick(items, {
+    // `@browser` (#71): a browser page first, when the browser tools work.
+    const browser: Item | undefined = this.deps.browserUsable?.()
+      ? {
+          label: '$(globe) Browser page…',
+          description: 'screenshot, URL and console errors of a page in the integrated browser',
+          alwaysShow: true,
+        }
+      : undefined;
+    const picked = await vscode.window.showQuickPick(browser ? [browser, ...items] : items, {
       title: 'Attach a file to the prompt',
       matchOnDescription: true,
       canPickMany: true,
     });
-    for (const p of picked ?? []) this.addAttachment({ uri: p.uri.toString(), name: p.rel });
+    for (const p of picked ?? [])
+      if (p.uri && p.rel !== undefined) this.addAttachment({ uri: p.uri.toString(), name: p.rel });
+    if (browser && picked?.includes(browser)) {
+      const attachments = await this.deps.browserAttachments?.(this.sessionId);
+      for (const a of attachments ?? []) {
+        if (!a.image) {
+          this.addAttachment(a);
+          continue;
+        }
+        // The screenshot goes the way of a dropped image (#59): the webview scales it down, then the size and type
+        // checks run on what comes back. Without the webview, the checks run on it as it is.
+        if (!this.acceptsImages() || this.imageCount() >= MAX_IMAGES) {
+          this.notice(this.acceptsImages() ? TOO_MANY_IMAGES_NOTICE : NO_IMAGES_NOTICE);
+          continue;
+        }
+        if (this.ready) {
+          const { mimeType, data } = a.image;
+          this.post({ type: 'prepareImage', name: a.name, mimeType, data, uri: a.uri });
+        } else this.attachImage(a.name, a.image.mimeType, a.image.data, a.uri || undefined);
+      }
+    }
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.ready = false;
     if (this.timer) clearTimeout(this.timer);
     for (const d of this.disposables) d.dispose();
     this.disposables.length = 0;
@@ -943,22 +1251,11 @@ class ChatPanel implements vscode.Disposable {
   }
 }
 
-/** Folder for images opened from the chat (#59), under the OS temp folder. */
-const IMAGE_DIR = path.join(os.tmpdir(), 'sunbeam-images');
-
-/**
- * Opens an inline chat image (#59) in VS Code's image preview: written to a temp file named by its content hash,
- * so opening the same image again reuses the file. Only accepted image types with valid base64 are written.
- */
+/** Opens an inline chat image (#59) in VS Code's image preview, written by `writeChatImage`. */
 async function openImage(mimeType: string, data: string, logger: Logger): Promise<void> {
-  if (!imageDataUri(mimeType, data)) return;
-  const bytes = Buffer.from(data, 'base64');
-  const hash = createHash('sha256').update(bytes).digest('hex').slice(0, 16);
-  const file = path.join(IMAGE_DIR, `${hash}.${extensionForMime(mimeType.toLowerCase())}`);
   try {
-    await fs.mkdir(IMAGE_DIR, { recursive: true });
-    await fs.writeFile(file, bytes);
-    await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(file));
+    const file = await writeChatImage(mimeType, data);
+    if (file) await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(file));
   } catch (err) {
     logger.warn(`Could not open the image: ${errorMessage(err)}`);
     void vscode.window.showWarningMessage(`Could not open the image: ${errorMessage(err)}`);
@@ -976,32 +1273,67 @@ async function openHttpLink(href: string): Promise<void> {
   if (uri.scheme === 'http' || uri.scheme === 'https') await vscode.env.openExternal(uri);
 }
 
+function parseChatDrafts(raw: unknown): Map<string, string> {
+  const result = new Map<string, string>();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return result;
+  for (const [id, text] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof text === 'string' && text.length > 0) result.set(id, text);
+  }
+  return result;
+}
+
 /**
  * `ChatPanels` on `WebviewPanel`s (phase 6): one tab per node, restored after reload by a serializer
  * (disconnected sessions show their cached transcript until phase 8 reconnects them).
  */
 export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Disposable {
   private readonly panels = new Map<string, ChatPanel>();
+  private readonly tabs: VscodeSerializedTabs;
+  /** Unsent composer drafts mirrored from live webviews to workspaceState (#281). */
+  private savedDrafts = new Map<string, string>();
+  /** See `ChatPanel.confirmedOutside` (#187). */
+  private readonly confirmedOutside = new Set<string>();
   /** The newest tab icon request per tab (see `applyIcon`). */
   private readonly iconRequests = new LatestRequest<ChatPanel>();
+  /** Last `(harnessId, archived)` icon requested per tab, so unrelated record updates are no-ops (#200). */
+  private readonly iconKeys = new WeakMap<ChatPanel, string>();
   private readonly disposables: { dispose(): void }[] = [];
   private readonly ctx: ChatContext;
   private lastActive: string | undefined;
   /** Composer text for sessions whose chat tab is closed (#94), set when the tab opens. */
   private readonly pendingInputs = new Map<string, { text: string; onlyIfEmpty: boolean }>();
+  /** Per session: settles when its last send has started (#223). */
+  private readonly sendChains = new Map<string, Promise<void>>();
 
   constructor(private readonly deps: ChatPanelDeps) {
-    const files = new FileExistenceCache(() => {
+    const rerender = () => {
       for (const panel of this.panels.values()) panel.scheduleUpdate();
-    });
+    };
+    const files = new FileExistenceCache(rerender);
+    const images = new ImageRegistry();
+    const fileFacts = new FileFactsCache(rerender, images);
     this.ctx = {
       store: deps.store,
       harnessDisplayName: (id) => deps.harnessDisplayName(id),
       locale: vscode.env.language,
+      remote: vscode.env.remoteName !== undefined,
       fileExists: (absPath, roots) => files.get(absPath, roots),
-      prompts: () => deps.prompts?.() ?? [],
-      images: new ImageRegistry(),
+      prompts: (sessionId) => deps.prompts?.(sessionId) ?? [],
+      committee: (sessionId) =>
+        deps.committeeButton?.(sessionId) ?? {
+          enabled: false,
+          title: 'Review branch with committee',
+        },
+      images,
+      fileFacts,
+      get inlineLimitMb() {
+        return vscode.workspace
+          .getConfiguration('sunbeam')
+          .get<number>(INLINE_CONTENT_LIMIT, DEFAULT_INLINE_LIMIT_MB);
+      },
     };
+    this.tabs = new VscodeSerializedTabs(CHAT_VIEW_TYPE, OPEN_CHAT_TABS_KEY, deps.workspaceState);
+    this.savedDrafts = parseChatDrafts(deps.workspaceState?.get(CHAT_DRAFTS_KEY));
     this.disposables.push(
       vscode.window.registerWebviewPanelSerializer(CHAT_VIEW_TYPE, {
         deserializeWebviewPanel: (panel, state: unknown) => {
@@ -1015,6 +1347,13 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
         // Hidden tabs get no content updates, but their title (and "● ") must follow.
         if (c.keys.some((k) => k === 'title' || k === 'state' || k === 'pending' || k === 'record'))
           own?.updateTitle();
+        // #200: toggling archived flips the tab icon on the session and its open subagent tabs.
+        if (c.keys.includes('record')) {
+          for (const id of deps.store.subtree(c.sessionId)) {
+            const chat = this.panels.get(id);
+            if (chat) this.applyIcon(chat);
+          }
+        }
         // Titles and states of related nodes appear in links and headers.
         if (c.keys.includes('title') || c.keys.includes('state')) {
           const node = deps.store.get(c.sessionId);
@@ -1024,11 +1363,19 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
       }),
       // #152: a session replaced on reconnect (it never ran a prompt): its tab shows the new session instead.
       deps.sessions.onDidReplaceSession(({ oldId, newId }) => {
+        this.setDraft(oldId, '');
         const chat = this.panels.get(oldId);
-        if (!chat) return;
-        const preserveFocus = !chat.panel.active;
-        chat.panel.dispose();
-        this.open(newId, { preserveFocus });
+        if (chat) {
+          const preserveFocus = !chat.panel.active;
+          const viewColumn = chat.panel.viewColumn;
+          chat.panel.dispose();
+          this.open(newId, { preserveFocus, viewColumn });
+          return;
+        }
+        const pending = this.tabs.takePending(oldId);
+        if (!pending) return;
+        this.open(newId, { preserveFocus: true, viewColumn: pending.viewColumn });
+        this.tabs.closePending(pending);
       }),
       deps.store.onDidChangeTree(() => {
         for (const [id, panel] of this.panels) {
@@ -1037,8 +1384,16 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
       }),
       // Every open chat follows the settings at once, including its history (#81, #120).
       vscode.workspace.onDidChangeConfiguration((e) => {
-        if (CHAT_TOGGLES.some((key) => e.affectsConfiguration(`sunbeam.${key}`)))
+        if (
+          [...CHAT_TOGGLES, INLINE_CONTENT_LIMIT, PROMPT_SUGGESTIONS, ...COMMITTEE_SETTINGS].some(
+            (key) => e.affectsConfiguration(`sunbeam.${key}`),
+          )
+        )
           for (const panel of this.panels.values()) panel.scheduleUpdate();
+      }),
+      // #248: the committee button follows workspace trust.
+      vscode.workspace.onDidGrantWorkspaceTrust(() => {
+        for (const panel of this.panels.values()) panel.scheduleUpdate();
       }),
     );
     if (deps.onDidChangePrompts)
@@ -1050,7 +1405,7 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
     if (deps.onDidChangeHarnesses)
       this.disposables.push(
         deps.onDidChangeHarnesses(() => {
-          for (const chat of this.panels.values()) this.applyIcon(chat);
+          for (const chat of this.panels.values()) this.applyIcon(chat, true);
         }),
       );
   }
@@ -1060,39 +1415,113 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
    * tab applies: a restored tab asks before the ACP Registry has loaded (no registry icon yet, so the default)
    * and again when it has, and the first answer may arrive last.
    */
-  private applyIcon(chat: ChatPanel): void {
-    const harnessId = this.deps.store.rootOf(chat.sessionId)?.record.harnessId;
-    if (!harnessId || !this.deps.tabIcon) return;
+  private applyIcon(chat: ChatPanel, force = false): void {
+    const root = this.deps.store.rootOf(chat.sessionId);
+    if (!root || !this.deps.tabIcon) return;
+    const archived = root.record.archived;
+    const key = `${root.record.harnessId}:${archived ? 'archived' : 'active'}`;
+    if (!force && this.iconKeys.get(chat) === key) return;
+    this.iconKeys.set(chat, key);
     const current = this.iconRequests.begin(chat);
-    void this.deps.tabIcon(harnessId).then((icon) => {
+    void this.deps.tabIcon(root.record.harnessId, { archived }).then((icon) => {
       if (icon && current() && this.panels.get(chat.sessionId) === chat) chat.panel.iconPath = icon;
     });
   }
 
-  private adopt(sessionId: string, panel: vscode.WebviewPanel): ChatPanel {
+  private setDraft(sessionId: string, text: string): void {
+    const prev = this.savedDrafts.get(sessionId) ?? '';
+    if (prev === text) return;
+    if (text.length > 0) this.savedDrafts.set(sessionId, text);
+    else this.savedDrafts.delete(sessionId);
+    if (this.deps.workspaceState) {
+      void this.deps.workspaceState.update(CHAT_DRAFTS_KEY, Object.fromEntries(this.savedDrafts));
+    }
+  }
+
+  private adopt(
+    sessionId: string,
+    panel: vscode.WebviewPanel,
+    registration:
+      | {
+          kind: 'created';
+          knownBefore: ReadonlySet<vscode.Tab>;
+          requestedColumn: vscode.ViewColumn;
+        }
+      | { kind: 'restored' },
+  ): ChatPanel {
     const openChat = (id: string) => {
       this.open(id);
     };
-    const chat = new ChatPanel(sessionId, panel, this.deps, this.ctx, openChat, () => {
-      if (this.panels.get(sessionId) === chat) this.panels.delete(sessionId);
-    });
+    const chat = new ChatPanel(
+      sessionId,
+      panel,
+      this.deps,
+      this.ctx,
+      openChat,
+      () => {
+        if (this.panels.get(sessionId) === chat) {
+          this.panels.delete(sessionId);
+          this.tabs.unregisterLive(sessionId);
+        }
+      },
+      this.sendInOrder,
+      this.confirmedOutside,
+      (text) => {
+        this.setDraft(sessionId, text);
+      },
+    );
     this.panels.set(sessionId, chat);
+    if (registration.kind === 'created') {
+      const col = this.tabs.resolveColumn(panel.viewColumn, registration.requestedColumn);
+      this.tabs.registerCreated(sessionId, col, registration.knownBefore);
+    } else {
+      this.tabs.registerRestored(sessionId, panel.viewColumn, panel.visible);
+    }
     const input = this.pendingInputs.get(sessionId);
     if (input) {
       this.pendingInputs.delete(sessionId);
       chat.setInput(input.text, input.onlyIfEmpty);
     }
     if (panel.active) this.lastActive = sessionId;
-    chat.trackActive(() => {
-      this.lastActive = sessionId;
-    });
+    chat.trackViewState(
+      () => {
+        this.lastActive = sessionId;
+      },
+      () => {
+        this.tabs.onPanelVisible(sessionId, panel.viewColumn);
+      },
+    );
     panel.iconPath = vscode.Uri.joinPath(this.deps.extensionUri, 'media', 'sessions.svg');
     this.applyIcon(chat);
     return chat;
   }
 
+  private createPanel(
+    sessionId: string,
+    viewColumn: vscode.ViewColumn,
+    preserveFocus: boolean,
+  ): ChatPanel {
+    const knownBefore = this.tabs.knownTabs();
+    const panel = vscode.window.createWebviewPanel(
+      CHAT_VIEW_TYPE,
+      nodeTitle(this.deps.store, sessionId),
+      { viewColumn, preserveFocus },
+      {
+        enableScripts: true,
+        enableFindWidget: true,
+        retainContextWhenHidden: false,
+        localResourceRoots: [vscode.Uri.joinPath(this.deps.extensionUri, 'dist')],
+      },
+    );
+    return this.adopt(sessionId, panel, {
+      kind: 'created',
+      knownBefore,
+      requestedColumn: viewColumn,
+    });
+  }
+
   isOpen(sessionId: string): boolean {
-    return this.panels.has(sessionId);
+    return this.panels.has(sessionId) || this.tabs.hasPending(sessionId);
   }
 
   /** The node's chat tab is open and visible. */
@@ -1104,18 +1533,7 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
     void this.deps.sessions.reconnectIfRestored(sessionId);
     const preserveFocus = options.preserveFocus === true;
     if (!this.reveal(sessionId, preserveFocus)) {
-      const panel = vscode.window.createWebviewPanel(
-        CHAT_VIEW_TYPE,
-        nodeTitle(this.deps.store, sessionId),
-        { viewColumn: vscode.ViewColumn.Active, preserveFocus },
-        {
-          enableScripts: true,
-          enableFindWidget: true,
-          retainContextWhenHidden: false,
-          localResourceRoots: [vscode.Uri.joinPath(this.deps.extensionUri, 'dist')],
-        },
-      );
-      this.adopt(sessionId, panel);
+      this.createPanel(sessionId, options.viewColumn ?? vscode.ViewColumn.Active, preserveFocus);
     }
     if (options.scrollToRequest)
       this.panels.get(sessionId)?.scrollToRequest(options.scrollToRequest);
@@ -1124,9 +1542,18 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
 
   reveal(sessionId: string, preserveFocus: boolean): boolean {
     const chat = this.panels.get(sessionId);
-    if (!chat) return false;
-    if (!chat.panel.visible) chat.reloading();
-    chat.panel.reveal(undefined, preserveFocus);
+    if (chat) {
+      if (!chat.panel.visible) chat.reloading();
+      chat.panel.reveal(undefined, preserveFocus);
+      return true;
+    }
+    const pending = this.tabs.takePending(sessionId);
+    if (!pending) return false;
+    const hadPendingInput = this.pendingInputs.has(sessionId);
+    const created = this.createPanel(sessionId, pending.viewColumn, preserveFocus);
+    const savedDraft = this.savedDrafts.get(sessionId);
+    if (!hadPendingInput && savedDraft) created.setInput(savedDraft, true);
+    this.tabs.closePending(pending);
     return true;
   }
 
@@ -1143,18 +1570,73 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
     const chat = this.panels.get(sessionId);
     chat?.setInput('', false);
     this.pendingInputs.delete(sessionId);
+    this.setDraft(sessionId, '');
     const sent = chat
       ? chat.submit(text, undefined, steer)
-      : steer
-        ? this.deps.sessions.steer(sessionId, text, [])
-        : this.deps.sessions.submit(sessionId, text, []);
+      : this.submitWithoutChat(sessionId, text, steer);
     sent.catch((err: unknown) => {
       this.deps.reportError(sessionId, err);
     });
   }
 
+  /** `sendPrompt` for a session without a chat tab, with the slash-command fallback (#223) like the chat's. */
+  private submitWithoutChat(sessionId: string, text: string, steer: boolean): Promise<void> {
+    return this.sendInOrder(sessionId, async () => {
+      const fallback = await this.deps.slashFallback?.(sessionId, text);
+      if (fallback === 'cancelled') {
+        this.restoreDraft(sessionId, text);
+        return undefined;
+      }
+      const resolved = fallback?.text ?? text;
+      const opts = { title: fallback?.title };
+      return {
+        done: steer
+          ? this.deps.sessions.steer(sessionId, resolved, [], opts)
+          : this.deps.sessions.submit(sessionId, resolved, [], {
+              ...opts,
+              // The same committee allowance (#248) as a send from the chat tab.
+              turn: this.deps.turnFor?.(sessionId, resolved),
+            }),
+      };
+    });
+  }
+
+  /** A prompt that was not sent goes back above the draft: into the chat tab, or kept for it (#223). */
+  private restoreDraft(sessionId: string, text: string): void {
+    const chat = this.panels.get(sessionId);
+    if (chat) {
+      chat.restoreDraft(text, []);
+      return;
+    }
+    if (!this.deps.store.get(sessionId)) return;
+    const pending = this.pendingInputs.get(sessionId);
+    this.pendingInputs.set(sessionId, {
+      text: pending?.text ? `${text}\n\n${pending.text}` : text,
+      onlyIfEmpty: pending?.onlyIfEmpty ?? true,
+    });
+  }
+
+  /**
+   * Starts a session's sends in the order they were made (#223): each waits until the one before it has started
+   * (a slash-command fallback may ask a question first), not for its turn (the session queues turns). Shared by
+   * the chat tab and sends made without one.
+   */
+  private readonly sendInOrder: SendInOrder = async (sessionId, start) => {
+    const started = (this.sendChains.get(sessionId) ?? Promise.resolve()).then(start);
+    const tail = started.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.sendChains.set(sessionId, tail);
+    void tail.then(() => {
+      if (this.sendChains.get(sessionId) === tail) this.sendChains.delete(sessionId);
+    });
+    const send = await started;
+    if (send) await send.done;
+  };
+
   chatColumn(sessionId: string): vscode.ViewColumn | undefined {
-    return this.panels.get(sessionId)?.panel.viewColumn;
+    return this.panels.get(sessionId)?.panel.viewColumn ?? this.tabs.pendingColumn(sessionId);
   }
 
   setInput(sessionId: string, text: string, options: { onlyIfEmpty?: boolean } = {}): void {
@@ -1176,7 +1658,8 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
 
   /**
    * Restores a chat tab after a window reload (`WebviewPanelSerializer`). The webview state holds the session
-   * id; tabs of sessions that no longer exist are closed.
+   * id; tabs of sessions that no longer exist are closed. If a live tab already exists for the session, the
+   * duplicate is closed and the live tab is revealed (#281).
    */
   restore(panel: vscode.WebviewPanel, state: unknown): boolean {
     const sessionId =
@@ -1185,12 +1668,24 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
       isString((state as { sessionId?: unknown }).sessionId)
         ? (state as { sessionId: string }).sessionId
         : undefined;
-    if (!sessionId || !this.deps.store.get(sessionId) || this.panels.has(sessionId)) {
+    if (!sessionId || !this.deps.store.get(sessionId)) {
       panel.dispose();
       return false;
     }
-    this.adopt(sessionId, panel);
+    if (this.panels.has(sessionId)) {
+      const preserveFocus = !panel.active;
+      panel.dispose();
+      this.reveal(sessionId, preserveFocus);
+      return false;
+    }
+    this.adopt(sessionId, panel, { kind: 'restored' });
     return true;
+  }
+
+  /** Test seam (#281): re-reads persisted tab layout and drafts from workspaceState as after a window reload. */
+  rehydrateTabs(): void {
+    this.savedDrafts = parseChatDrafts(this.deps.workspaceState?.get(CHAT_DRAFTS_KEY));
+    this.tabs.rehydrate();
   }
 
   /** Test seam: the webview panel of a node's chat. */
@@ -1204,8 +1699,15 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
   }
 
   /** Test mode: click an element in the node's webview, or type into its composer. */
-  testClick(sessionId: string, selector: string): void {
-    this.panels.get(sessionId)?.sendTest({ type: 'testClick', selector });
+  testClick(sessionId: string, selector: string, detail?: number): void {
+    this.panels
+      .get(sessionId)
+      ?.sendTest({ type: 'testClick', selector, ...(detail === undefined ? {} : { detail }) });
+  }
+
+  /** Test mode: a raw message as if the node's webview had sent it. */
+  testReceive(sessionId: string, raw: unknown): Promise<void> {
+    return this.panels.get(sessionId)?.receive(raw) ?? Promise.resolve();
   }
 
   testInput(sessionId: string, text: string): void {
@@ -1217,10 +1719,19 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
   }
 
   /** Test mode (#80): press a key in the composer, move the mouse over an element, narrow the composer. */
-  testKey(sessionId: string, key: string, options: { shift?: boolean; mod?: boolean } = {}): void {
-    this.panels
-      .get(sessionId)
-      ?.sendTest({ type: 'testKey', key, shift: options.shift, mod: options.mod });
+  testKey(
+    sessionId: string,
+    key: string,
+    options: { shift?: boolean; mod?: boolean; alt?: boolean; code?: string } = {},
+  ): void {
+    this.panels.get(sessionId)?.sendTest({
+      type: 'testKey',
+      key,
+      shift: options.shift,
+      mod: options.mod,
+      alt: options.alt,
+      code: options.code,
+    });
   }
 
   testHover(sessionId: string, selector: string): void {
@@ -1231,9 +1742,12 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
     this.panels.get(sessionId)?.sendTest({ type: 'testWidth', width });
   }
 
-  /** Test mode (#59): paste image files into the composer, or drop files or VS Code URIs onto it. */
-  testPaste(sessionId: string, files: TestFile[]): void {
-    this.panels.get(sessionId)?.sendTest({ type: 'testPaste', files });
+  /**
+   * Test mode (#59): paste image files (and clipboard data by MIME type, #145) into the composer, or drop files or
+   * VS Code URIs onto it.
+   */
+  testPaste(sessionId: string, files: TestFile[], data?: Record<string, string>): void {
+    this.panels.get(sessionId)?.sendTest({ type: 'testPaste', files, data });
   }
 
   testDrop(sessionId: string, drop: { files?: TestFile[]; uris?: string[] }): void {
@@ -1241,8 +1755,11 @@ export class ChatPanelManager implements ChatPanels, PromptTarget, vscode.Dispos
   }
 
   dispose(): void {
+    // Stop persisting before disposing panels so a window reload keeps the open tab layout (#281).
+    this.tabs.dispose();
     for (const p of [...this.panels.values()]) p.panel.dispose();
     this.panels.clear();
     for (const d of this.disposables) d.dispose();
+    void disposeEmbeddedFiles();
   }
 }

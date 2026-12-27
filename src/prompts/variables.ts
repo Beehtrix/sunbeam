@@ -6,6 +6,17 @@
  *
  * `{{input}}` (#134) is the prompt editor's text. A prompt that uses it is a transform: the editor's Improve menu
  * lists it and the composer's `//` list leaves it out. Its answer is taken from `<result>…</result>`.
+ *
+ * `{{reviewPresets}}` (#248) lists the available review presets with their `delegate` arguments: a prompt that uses
+ * it runs only where the session can delegate, and its turn may start one delegate per preset beyond
+ * `sunbeam.delegation.maxRunning`.
+ *
+ * `{{issue}}` and `{{pullRequest}}` (#154) quote a GitHub issue or pull request (number, title, URL, description). Only
+ * the GitHub Pull Requests extension's rows fill them (Start Session for Issue / PR, Review PR): a prompt that uses
+ * them is left out of the composer's `//` list.
+ *
+ * `{{parameters}}` (#223) is the text typed after a slash command that the Prompt Library answered for the agent
+ * (the slash-command fallback); empty when the prompt is used otherwise. Unlike `{{input}}` it marks nothing.
  */
 
 /** The findings block's first line; also how a review turn is recognized again after a reload. */
@@ -22,6 +33,18 @@ export const FINDINGS_BLOCK = [
   'first, then one line with your overall verdict. If you find nothing worth fixing, say so. Do not change any',
   'files.',
 ].join('\n');
+
+/**
+ * Text quoted into a prompt (the transcript) without the findings format (#223): a quoted review prompt would
+ * otherwise make the new prompt look like a review (`isReviewPrompt` looks for `FINDING_FORMAT_INTRO`).
+ */
+export function withoutFindingsFormat(text: string): string {
+  return text
+    .split(FINDINGS_BLOCK)
+    .join('[the findings format]')
+    .split(FINDING_FORMAT_INTRO)
+    .join('[the findings format]');
+}
 
 /** The variables Sunbeam knows, in the order the editor lists them. */
 export const PROMPT_VARIABLES = [
@@ -49,6 +72,26 @@ export const PROMPT_VARIABLES = [
     name: 'input',
     description:
       "The prompt editor's text; marks the prompt as a transform for the editor's Improve menu",
+  },
+  {
+    name: 'parameters',
+    description:
+      'The text typed after the slash command when the prompt answers one the agent does not offer (else empty)',
+  },
+  {
+    name: 'reviewPresets',
+    description:
+      'The review presets as delegate arguments, one per line (Manage Presets); the prompt then needs delegation',
+  },
+  {
+    name: 'issue',
+    description:
+      'A GitHub issue (number, title, URL, description); only Start Session for Issue in the GitHub Issues view fills it',
+  },
+  {
+    name: 'pullRequest',
+    description:
+      'A GitHub pull request (number, title, URL, description); only the GitHub Pull Requests view actions fill it',
   },
   {
     name: 'transcript',
@@ -102,6 +145,12 @@ export function bodySummary(body: string, max = 120): string {
   return line.length > max ? `${line.slice(0, max - 1).trimEnd()}…` : line;
 }
 
+/** Whether a prompt body is about a GitHub issue or pull request (#154): it uses `{{issue}}` or `{{pullRequest}}`. */
+export function isGitHubBody(body: string): boolean {
+  const used = usedVariables(body);
+  return used.includes('issue') || used.includes('pullRequest');
+}
+
 /** Whether a prompt body is a transform (#134): it uses `{{input}}`. */
 export function isTransformBody(body: string): boolean {
   return usedVariables(body).includes('input');
@@ -114,14 +163,23 @@ export const RESULT_INSTRUCTION = [
 ].join(' ');
 
 /**
- * The text inside the last `<result>…</result>` of an answer (#134), without the line breaks right inside the
- * markers; undefined when the answer has none.
+ * The answer's result (#134), without the line breaks right inside the markers; undefined when it has none. The
+ * markers on their own lines (as `RESULT_INSTRUCTION` asks) win: from the first line that is just `<result>` to the
+ * last line that is just `</result>`, so a preamble that mentions the tag and a result that itself contains the
+ * markers both stay out of / inside it (#139). Without such lines: the first `<result>` to the last `</result>`.
  */
 export function extractResult(answer: string): string | undefined {
-  const start = answer.lastIndexOf('<result>');
+  const open = /^[ \t]*<result>[ \t]*\r?$/m.exec(answer);
+  const closes = [...answer.matchAll(/^[ \t]*<\/result>[ \t]*\r?$/gm)];
+  const close = closes.at(-1);
+  if (open && close && close.index > open.index) {
+    const body = answer.slice(open.index + open[0].length, close.index);
+    return body.replace(/^\n/, '').replace(/\r?\n$/, '');
+  }
+  const start = answer.indexOf('<result>');
   if (start < 0) return undefined;
-  const end = answer.indexOf('</result>', start);
-  if (end < 0) return undefined;
+  const end = answer.lastIndexOf('</result>');
+  if (end < start + '<result>'.length) return undefined;
   return answer
     .slice(start + '<result>'.length, end)
     .replace(/^[ \t]*\r?\n/, '')

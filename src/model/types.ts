@@ -32,6 +32,18 @@ export interface SessionRecord {
   worktreeRepo?: string | undefined;
   /** Start preset chosen in New Session (#28); reconnects re-send its `_meta` and re-run its marked commands. */
   startPresetId?: string | undefined;
+  /**
+   * #222: the Remote Control checkbox of New Session: turns the harness's Remote Control command on or off over the
+   * preset's. Undefined (older records, harnesses without the command): as the preset has it.
+   */
+  startRemoteControl?: boolean | undefined;
+  /** #212: settings chosen in New Session (model, effort, mode, …), sent again when a never-prompted session starts fresh. */
+  startConfigOptions?: { configId: string; value: string | boolean }[] | undefined;
+  /**
+   * #159: the session's Custom list of MCP server names (user, workspace and managed servers), sent again on every
+   * reconnect, reset and "New session from this one". Undefined: Default, the default set as it is at each setup.
+   */
+  startMcpServers?: string[] | undefined;
   archived: boolean;
   group?: string | undefined;
   createdAt: string;
@@ -41,6 +53,11 @@ export interface SessionRecord {
   lastViewedTurnAt?: string | undefined;
   /** A temporary session (#134): one Prompt Library prompt run for another session. Validate with `temporaryOf`. */
   temporary?: TemporaryInfo | undefined;
+  /**
+   * A delegate session (#29): started by another session (its caller) through the delegation tools, shown nested
+   * under it. Validate with `delegateOf`.
+   */
+  delegate?: DelegateInfo | undefined;
   /**
    * #152: Sunbeam started this session and no prompt was sent yet. Agents may keep nothing for such a session
    * (codex-acp writes its rollout only at the first turn), so a reconnect starts a new session in its place
@@ -110,6 +127,58 @@ export function temporaryOf(record: SessionRecord): TemporaryInfo | undefined {
     ...(typeof r['finishedAt'] === 'string' ? { finishedAt: r['finishedAt'] } : {}),
     ...(typeof cost?.['amount'] === 'number' && typeof cost['currency'] === 'string'
       ? { cost: { amount: cost['amount'], currency: cost['currency'] } }
+      : {}),
+  };
+}
+
+/**
+ * Whether the user prompts and configures the session: not a temporary session (#134, one prompt) nor a delegate
+ * (#29, only its caller prompts it). Those chats are read-only: the user watches, answers requests and cancels.
+ */
+export function userDriven(record: SessionRecord): boolean {
+  return !record.temporary && !record.delegate;
+}
+
+/** How a delegate's last turn stands (#29). `interrupted`: the window reloaded while it ran. */
+export type DelegateTurnState = 'running' | 'done' | 'failed' | 'cancelled' | 'interrupted';
+
+const DELEGATE_TURN_STATES: readonly DelegateTurnState[] = TEMPORARY_STATES;
+
+/** Persisted with a delegate session's record (#29). */
+export interface DelegateInfo {
+  /** The session that started it; it is shown under that session. */
+  callerId: string;
+  /** The last turn the caller started (persisted, so that a window reload reports it interrupted). */
+  turn?:
+    { state: DelegateTurnState; startedAt: string; finishedAt?: string | undefined } | undefined;
+  /**
+   * #236: `true` when it was archived because its caller was (unarchiving the caller restores it); `false` when
+   * the user unarchived it while its caller stayed archived or was gone (it is not archived again for that).
+   */
+  archivedWithCaller?: boolean | undefined;
+}
+
+/** A record's delegate info when it is well-formed (records are untrusted stored data). */
+export function delegateOf(record: SessionRecord): DelegateInfo | undefined {
+  const d: unknown = record.delegate;
+  if (typeof d !== 'object' || d === null) return undefined;
+  const r = d as Record<string, unknown>;
+  if (typeof r['callerId'] !== 'string' || !r['callerId']) return undefined;
+  const t = r['turn'] as Record<string, unknown> | undefined;
+  const state = DELEGATE_TURN_STATES.find((s) => s === t?.['state']);
+  return {
+    callerId: r['callerId'],
+    ...(state && typeof t?.['startedAt'] === 'string'
+      ? {
+          turn: {
+            state,
+            startedAt: t['startedAt'],
+            ...(typeof t['finishedAt'] === 'string' ? { finishedAt: t['finishedAt'] } : {}),
+          },
+        }
+      : {}),
+    ...(typeof r['archivedWithCaller'] === 'boolean'
+      ? { archivedWithCaller: r['archivedWithCaller'] }
       : {}),
   };
 }
@@ -422,6 +491,14 @@ export type TranscriptItem =
       attachments?: unknown[] | undefined;
       /** A user message sent into the running turn (#84), shown with a "Steered" tag. */
       steered?: boolean | undefined;
+      /**
+       * A generated prompt (#231: the slash-command fallback, a review, a fix of review findings): the chat shows
+       * it collapsed under this name. Not known for a message the agent replays.
+       */
+      title?: string | undefined;
+      /** #293: a live thought's first and latest chunk (ISO), for "Thought for 12s"; replayed ones have none. */
+      startedAt?: string | undefined;
+      endedAt?: string | undefined;
     }
   | { kind: 'toolCall'; toolCallId: string }
   | { kind: 'plan'; planId: string; removed?: boolean | undefined }
@@ -447,6 +524,22 @@ export type TranscriptItem =
   | { kind: 'interaction'; key: string }
   /** `summary`: the turn's walkthrough (#73), only when the turn did work. */
   | { kind: 'turnEnd'; stopReason?: string | undefined; summary?: TurnSummary | undefined }
+  /**
+   * Files an agent sent with Sunbeam's `send_file` tool (#187), as ACP `resource_link` blocks, with its caption.
+   * Kept by Sunbeam (the agent's history does not have it), so it is in the transcript cache.
+   */
+  | {
+      kind: 'files';
+      caption?: string | undefined;
+      files: unknown[];
+      /** The `send_file` tool call it follows, so a history replay can put it back in place. */
+      afterToolCallId?: string | undefined;
+      /**
+       * A browser screenshot (#71), anchored to its `screenshot_page` call. A replay that does not bring that call
+       * back (a `/clear`, or no anchor) drops it instead of adding it at the end (review finding on #265).
+       */
+      screenshot?: true | undefined;
+    }
   /** A marker line in the chat: where cached history ends, where a reconnect happened (phase 8). */
   | { kind: 'divider'; label: string }
   /** A prompt run on a temporary session for this one (#134). */
@@ -478,6 +571,13 @@ export interface SessionData {
   toolCalls: Map<string, ToolCall>;
   modifiedFiles: Map<string, ModifiedFile>;
   commands: AvailableCommand[];
+  /**
+   * Prompts the agent predicts the user sends next (#88, `prompt_suggestions_update`), as composer text, most
+   * likely first. Not part of history: replayed updates are ignored and a new turn clears them.
+   */
+  promptSuggestions?: string[] | undefined;
+  /** #88: counts the agent's suggestion updates, so the chat can tell a resent identical list from the old one. */
+  promptSuggestionsSeq?: number | undefined;
   pendingRequests: PendingRequest[];
   /** Permission / elicitation requests of this node, pending and answered (by key). */
   interactions: Map<string, Interaction>;
@@ -523,6 +623,10 @@ interface SessionCapabilities {
   steering?: boolean | undefined;
   /** Prompts can carry images (#59): `image` in v1 `promptCapabilities` / v2 `session.prompt`. */
   images?: boolean | undefined;
+  /** The session can be taken up again after its process ends: `session/resume` or `session/load` (#29). */
+  resume?: boolean | undefined;
+  /** #248: the built-in Sunbeam MCP server was passed at the last setup (its tools can be used). */
+  sunbeamMcp?: boolean | undefined;
 }
 
 /**
@@ -566,10 +670,24 @@ export interface PromptAttachment {
 }
 
 /** A prompt typed while the agent was busy; sent when the session is idle again. */
+/**
+ * What a prompt carries to the turn that runs it (#248: a cap allowance of the Review Branch Committee): `start` when
+ * the turn starts on session `sessionId`, `end` once it ended (also after a failure). A prompt dropped from the queue
+ * never starts. In memory only.
+ */
+export interface TurnScope {
+  start(sessionId: string): void;
+  end(): void;
+}
+
 export interface QueuedPrompt {
   id: string;
   text: string;
   attachments: PromptAttachment[];
+  /** A generated prompt's name (#231): its message shows collapsed. */
+  title?: string | undefined;
+  /** #248: handed to the turn that sends it. */
+  turn?: TurnScope | undefined;
 }
 
 export interface SessionLive extends SessionData {
@@ -580,6 +698,11 @@ export interface SessionLive extends SessionData {
     { name: string; title?: string | undefined; version?: string | undefined } | undefined;
   connected: boolean;
   promptInFlight: boolean;
+  /**
+   * #178, #180: a new session is starting in this one's place (`SessionService.whileReplacing`, in memory only).
+   * The session counts as busy and its composer is disabled, so nothing typed meanwhile is lost with its tab.
+   */
+  replacing?: boolean | undefined;
   /** Prompts waiting for the current turn to end, oldest first (in memory only). */
   queuedPrompts: QueuedPrompt[];
   /** Queued prompts handed back to the composer (cancel, disconnect) until a chat panel takes them. */
@@ -593,10 +716,21 @@ export interface SessionLive extends SessionData {
   quota?: QuotaSnapshot | undefined;
   /** Agent instructions at the last setup (#55); in memory only, unknown until connected. */
   agentInstructions?: AgentInstructionsState | undefined;
+  /** #159: the MCP servers sent at the last setup, and those left out; in memory only, unknown until connected. */
+  mcpSetup?: McpSetupState | undefined;
   /** Reconnect progress or the reason the session is disconnected (phase 8). */
   issue?: ConnectionIssue | undefined;
   /** `cache`: the transcript was restored from the local cache, not replayed by the agent. */
   history?: HistorySource | undefined;
+}
+
+/** #159: where a server sent at setup came from. */
+export type McpSetupSource = 'mcp.json' | 'settings' | 'managed' | 'harness' | 'builtin';
+
+/** #159: the MCP servers a session's last setup sent (Session Info), and those left out with the reason. */
+export interface McpSetupState {
+  sent: { name: string; transport: string; source: McpSetupSource }[];
+  skipped: { name: string; reason: string }[];
 }
 
 export interface SubagentNode extends SessionData {

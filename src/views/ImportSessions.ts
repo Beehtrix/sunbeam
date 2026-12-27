@@ -33,7 +33,7 @@ export async function importSessions(deps: ImportSessionsDeps): Promise<ImportRe
     void vscode.window.showInformationMessage('Open a folder to import its agent sessions.');
     return undefined;
   }
-  const harness = await prompter.pick(harnessItems(deps.registry.getAll(), []), {
+  const harness = await prompter.pick(harnessItems(deps.registry.getEnabled(), []), {
     title: `${TITLE} — Harness`,
     placeholder: 'Which agent’s sessions?',
   });
@@ -73,7 +73,10 @@ export async function importSessions(deps: ImportSessionsDeps): Promise<ImportRe
         outcome: await deps.sessions.importSession(harnessId, s),
       })),
   );
-  const failed = results.filter((r) => r.outcome !== 'resumed' && r.outcome !== 'loaded');
+  // #302: an import archived while it reconnected is closed on purpose, not a failure.
+  const failed = results.filter(
+    (r) => r.outcome !== 'resumed' && r.outcome !== 'loaded' && r.outcome !== 'archived',
+  );
   if (failed.length)
     void vscode.window.showWarningMessage(
       `${failed.length} of ${results.length} imported session(s) could not be reconnected; they are shown as disconnected.`,

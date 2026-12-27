@@ -1,13 +1,14 @@
 import os from 'node:os';
 import * as vscode from 'vscode';
 import { type HarnessRegistry } from '../harness/HarnessRegistry';
-import { withLaunchVariant } from '../harness/resolve';
-import { type HarnessDefinition, type LaunchVariant } from '../harness/types';
+import { launchFingerprint, withLaunchVariant } from '../harness/resolve';
+import { type LaunchSpec, type LaunchVariant } from '../harness/types';
 import { Emitter } from '../util/emitter';
 import { type Logger } from '../util/logger';
 import { AcpConnection, type AuthHandler } from './AcpConnection';
 import { type FileAccess } from './ClientHandlers';
 import { type InteractionBroker } from './InteractionBroker';
+import { ProbeInteractionBroker } from './ProbeInteractionBroker';
 import { normalizeLevel } from './trafficFormat';
 import { SessionLogSinks } from './SessionLogSinks';
 import { TrafficLog, type LogSinkFactory } from './TrafficLog';
@@ -18,9 +19,14 @@ export interface ConnectionManagerOptions {
   files: FileAccess;
   broker: InteractionBroker;
   authHandler?: AuthHandler | undefined;
+  /** #212: harness probes: the remembered sign-in method only, never a prompt. */
+  probeAuthHandler?: AuthHandler | undefined;
   clientInfo: { name: string; title: string; version: string };
   sinkFactory?: LogSinkFactory | undefined;
 }
+
+/** Pools the protocol logs of a harness's probes (#212) under one key that no session ID can take. */
+const PROBE_LOG_PREFIX = 'harness-probe:';
 
 /** Thrown when launching an agent is attempted in an untrusted workspace. */
 class WorkspaceTrustError extends Error {
@@ -30,8 +36,9 @@ class WorkspaceTrustError extends Error {
   }
 }
 
-function processCwdFor(def: HarnessDefinition, sessionCwd: string): string {
-  switch (def.launch?.cwdPolicy ?? 'session') {
+/** Where the agent process runs: the prepared launch's policy (a binary install carries it too, #160 review). */
+function processCwdFor(launch: LaunchSpec, sessionCwd: string): string {
+  switch (launch.cwdPolicy) {
     case 'home':
       return os.homedir();
     case 'workspace':
@@ -57,8 +64,14 @@ export class ConnectionManager implements vscode.Disposable {
   private readonly changeEmitter = new Emitter<void>();
   readonly onDidChange = this.changeEmitter.event;
 
+  /** #212: probes never ask the user anything. */
+  private readonly probeBroker: ProbeInteractionBroker;
+
   constructor(private readonly options: ConnectionManagerOptions) {
     this.broker = options.broker;
+    this.probeBroker = new ProbeInteractionBroker((message) => {
+      options.logger.info(message);
+    });
   }
 
   /** Replaces how traffic-log channels are created (tests capture the log in memory). */
@@ -80,22 +93,48 @@ export class ConnectionManager implements vscode.Disposable {
     return this.all.find((c) => c.effectiveRoots(sessionId) !== undefined);
   }
 
+  /** Waits for the harness's initial registry load / local CLI detection when needed (#182). */
+  ensureHarnessReady(harnessId: string, variant?: LaunchVariant): Promise<void> {
+    if (!vscode.workspace.isTrusted) return Promise.resolve();
+    return this.options.registry.ensureReady(harnessId, variant);
+  }
+
   /**
    * Launches the harness and initializes ACP. Requires a trusted workspace. `forSession` names the session a
    * reconnect is for, so its protocol log goes to that session's channel even if the reconnect fails early.
    * `variant` picks the implementation that created the session (#150); a settings command still wins.
+   * `options.skipReadyWait` skips the initial registry/local-CLI wait when the caller already awaited
+   * `ensureHarnessReady` (e.g. `SessionService.reconnect` before acquiring a concurrency slot, #182).
+   * `options.probe` (#212): a harness probe signs in only with a remembered method, never asking, its permission and
+   * elicitation requests are declined without asking, and every probe of a harness logs to one
+   * `ACP: <harness> (probe)` channel. `options.signal` cancels the start, ending a process that is initializing.
+   * `options.onLaunch` gets the fingerprint (`launchFingerprint`) of the definition the launch uses.
    */
   async connect(
     harnessId: string,
     sessionCwd: string,
     forSession?: string,
     variant?: LaunchVariant,
+    options?: {
+      skipReadyWait?: boolean;
+      probe?: boolean;
+      signal?: AbortSignal;
+      onLaunch?: (fingerprint: string | undefined) => void;
+    },
   ): Promise<AcpConnection> {
     if (!vscode.workspace.isTrusted) throw new WorkspaceTrustError();
+    const signal = options?.signal;
+    const checkCancelled = () => {
+      if (signal?.aborted) throw new Error('Connection cancelled');
+    };
+    if (!options?.skipReadyWait) await this.options.registry.ensureReady(harnessId, variant);
+    checkCancelled();
     const resolved = this.options.registry.get(harnessId);
     if (!resolved) throw new Error(`Unknown harness "${harnessId}"`);
+    options?.onLaunch?.(launchFingerprint(resolved));
     const def = withLaunchVariant(resolved, variant);
     const launch = await this.options.registry.prepareLaunch(def, sessionCwd);
+    checkCancelled();
     const preferV2 =
       vscode.workspace.getConfiguration('sunbeam').get<boolean>('experimental.protocolV2', false) &&
       def.protocolPreference !== 1;
@@ -104,7 +143,8 @@ export class ConnectionManager implements vscode.Disposable {
       ++this.logSequence,
       this.sinks.factory,
       () => normalizeLevel(vscode.workspace.getConfiguration('sunbeam').get('log.level')),
-      forSession,
+      options?.probe ? `${PROBE_LOG_PREFIX}${def.id}` : forSession,
+      options?.probe ? 'probe' : undefined,
     );
     this.logs.add(trafficLog);
     const connection = await AcpConnection.start({
@@ -112,14 +152,19 @@ export class ConnectionManager implements vscode.Disposable {
       harnessName: def.displayName,
       launch,
       launchVariant: def.launchVariant,
-      processCwd: processCwdFor(def, sessionCwd),
+      processCwd: processCwdFor(launch, sessionCwd),
       preferV2,
       clientInfo: this.options.clientInfo,
+      // Probes only read settings; they never show a chat.
+      promptSuggestions:
+        !options?.probe &&
+        vscode.workspace.getConfiguration('sunbeam').get<boolean>('chat.promptSuggestions', true),
       trafficLog,
       files: this.options.files,
-      broker: () => this.broker,
+      broker: options?.probe ? () => this.probeBroker : () => this.broker,
       logger: this.options.logger,
-      authHandler: this.options.authHandler,
+      authHandler: options?.probe ? this.options.probeAuthHandler : this.options.authHandler,
+      signal,
     });
     this.connections.add(connection);
     connection.onDisconnected((e) => {

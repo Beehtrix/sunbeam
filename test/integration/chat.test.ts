@@ -3,7 +3,13 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as vscode from 'vscode';
-import { chatHtml, CHAT_VIEW_TYPE } from '../../src/chat/ChatPanels';
+import {
+  CHAT_DRAFTS_KEY,
+  chatHtml,
+  CHAT_VIEW_TYPE,
+  OPEN_CHAT_TABS_KEY,
+} from '../../src/chat/ChatPanels';
+import { matchesWebviewType } from '../../src/chat/serializedTabs';
 import { type SunbeamApi } from '../../src/extension';
 import { waitFor } from '../support/fakes';
 import { mockLaunch } from '../support/mockAgent';
@@ -213,14 +219,22 @@ suite('Chat view (integration)', function () {
     assert.equal(api.store.get(sessionId)?.state, 'requires_action');
     // #108: every button has a hover tooltip: header, composer, transcript and the pending card.
     assert.deepEqual(rendered()?.untitledButtons, [], 'buttons without a tooltip');
+    const pending = items().find((i) => i.kind === 'permission');
+    assert.ok(pending?.cardStyle, 'the pending permission is drawn as a card');
+    assert.notEqual(
+      pending.cardStyle.background,
+      rendered()?.theme.background,
+      'a pending permission keeps the widget background',
+    );
     await click('[data-kind="permission"] [data-option="allow-always"]');
     await waitFor(() => text().includes('permission:allow-always'), 10_000, 'agent got the answer');
     const card = items().find((i) => i.kind === 'permission');
     assert.match(card?.text ?? '', /Always allow/, 'the card shows the chosen option');
     assert.doesNotMatch(card?.text ?? '', /Reject/, 'buttons are gone');
+    assert.equal(card?.oneLine, true, 'answered: one line like a tool call (#162)');
   });
 
-  test('tool-call cards use the chat background and the theme panel border; other cards do not (#57)', async () => {
+  test('tool-call and answered permission cards use the chat background and the theme panel border (#57, #162)', async () => {
     api.chat.open(sessionId);
     await waitFor(() => items().some((i) => i.kind === 'tool'), 10_000, 'tool cards');
     const theme = rendered()!.theme;
@@ -236,12 +250,13 @@ suite('Chat view (integration)', function () {
         `tool card ${tool.id}`,
       );
     }
+    // An answered permission looks like a tool call (#162); the pending one kept the widget background
+    // (checked before it was answered).
     const permission = items().find((i) => i.kind === 'permission');
-    assert.ok(permission?.cardStyle, 'the permission card is drawn as a card');
-    assert.notEqual(
-      permission.cardStyle.background,
-      theme.background,
-      'other cards keep the widget background',
+    assert.deepEqual(
+      permission?.cardStyle,
+      { background: theme.background, borderColor: theme.panelBorder },
+      'answered permission card',
     );
   });
 
@@ -349,6 +364,42 @@ suite('Chat view (integration)', function () {
     }
   });
 
+  test('a message to a subagent is collapsed by default and toggles, across re-renders (#260)', async () => {
+    api.chat.open(sessionId);
+    const card = () => items().find((i) => i.kind === 'sessionMessage');
+    await waitFor(() => card() !== undefined, 10_000, 'session message card');
+    assert.equal(card()?.expanded, false, 'collapsed by default');
+    assert.match(card()?.text ?? '', /to Helper/);
+    await click('[data-kind="sessionMessage"] summary');
+    await waitFor(() => card()?.expanded === true, 5000, 'expanded');
+    // A chunk of the same message changes the item, so its card is rendered again: it stays open.
+    api.store.apply(sessionId, [
+      {
+        type: 'SessionMessage',
+        messageId: 'tu-helper',
+        senderSessionId: sessionId,
+        recipientSessionId: helper(),
+        text: ' and the changelog',
+        chunk: true,
+      },
+    ]);
+    await waitFor(
+      () => (card()?.text ?? '').includes('and the changelog'),
+      5000,
+      'card re-rendered',
+    );
+    assert.equal(card()?.expanded, true, 'still open after a re-render');
+    await click('[data-kind="sessionMessage"] summary');
+    await waitFor(() => card()?.expanded === false, 5000, 'collapsed again');
+    // Jumping to it (search) opens it.
+    const item = api.store
+      .get(sessionId)
+      ?.transcript.find((t) => t.kind === 'sessionMessage' && t.messageId === 'tu-helper');
+    assert.ok(item);
+    api.chat.open(sessionId, { scrollToItem: { item, fromEnd: 0 } });
+    await waitFor(() => card()?.expanded === true, 5000, 'opened by the jump');
+  });
+
   test('the subagent link opens the child tab: read-only, no input', async () => {
     api.chat.open(sessionId);
     await click('[data-action="open-subagent"]');
@@ -388,5 +439,153 @@ suite('Chat view (integration)', function () {
       false,
       'unknown session closed',
     );
+  });
+
+  test('archiving crosses out the tab icon on the session and open subagent tabs without changing the title (#200)', async () => {
+    const iconOf = (id: string) => api.chat.panelFor(id)?.iconPath;
+    const isArchivedIcon = (id: string) => {
+      const i = iconOf(id);
+      return (
+        !!i &&
+        !(i instanceof vscode.Uri) &&
+        i.light.fsPath.endsWith('-archived-light.svg') &&
+        i.dark.fsPath.endsWith('-archived-dark.svg')
+      );
+    };
+    const isActiveIcon = (id: string) => {
+      const i = iconOf(id);
+      return (
+        !!i &&
+        !(i instanceof vscode.Uri) &&
+        i.light.fsPath.endsWith('-light.svg') &&
+        !i.light.fsPath.endsWith('-archived-light.svg')
+      );
+    };
+
+    api.chat.open(sessionId);
+    await waitFor(
+      () => isActiveIcon(sessionId) && isActiveIcon(helper()),
+      5000,
+      'active icons before archive',
+    );
+    const parentTitle = api.chat.panelFor(sessionId)?.title;
+    const childTitle = api.chat.panelFor(helper())?.title;
+
+    await api.sessions.setArchived(sessionId, true);
+    await waitFor(
+      () => isArchivedIcon(sessionId) && isArchivedIcon(helper()),
+      5000,
+      'archived icons on session and subagent',
+    );
+    assert.equal(api.chat.panelFor(sessionId)?.title, parentTitle, 'session title unchanged');
+    assert.equal(api.chat.panelFor(helper())?.title, childTitle, 'subagent title unchanged');
+
+    const archived = iconOf(sessionId) as { light: vscode.Uri; dark: vscode.Uri };
+    const [light, dark] = await Promise.all([
+      fs.readFile(archived.light.fsPath, 'utf8'),
+      fs.readFile(archived.dark.fsPath, 'utf8'),
+    ]);
+    assert.match(light, /sunbeam-archived-mask/);
+    assert.match(light, /opacity:0\.55/);
+    assert.match(light, /<circle r="4" fill="#[0-9A-F]{6}"\/>/);
+    assert.doesNotMatch(light + dark, /currentColor/);
+    assert.notEqual(light, dark);
+
+    // A tab restored while archived also starts with the crossed-out icon.
+    api.chat.panelFor(helper())?.dispose();
+    await waitFor(() => !api.chat.isOpen(helper()), 5000, 'subagent closed');
+    const restored = vscode.window.createWebviewPanel(
+      CHAT_VIEW_TYPE,
+      'restored-archived',
+      vscode.ViewColumn.Active,
+      { enableScripts: true },
+    );
+    assert.equal(api.chat.restore(restored, { sessionId: helper() }), true);
+    await waitFor(() => isArchivedIcon(helper()), 5000, 'restored tab gets archived icon');
+
+    // Clearing archived restores the normal harness icon on both tabs.
+    await api.sessions.setArchived(sessionId, false);
+    await waitFor(
+      () => isActiveIcon(sessionId) && isActiveIcon(helper()),
+      5000,
+      'active icons restored after unarchive',
+    );
+  });
+
+  test('open() replaces an un-deserialized background tab in its editor group, and duplicate restore() reveals the live tab (#281)', async () => {
+    const chatTabsIn = (column: vscode.ViewColumn) =>
+      vscode.window.tabGroups.all
+        .filter((g) => g.viewColumn === column)
+        .flatMap((g) => g.tabs)
+        .filter(
+          (t) =>
+            t.input instanceof vscode.TabInputWebview &&
+            matchesWebviewType(t.input.viewType, CHAT_VIEW_TYPE),
+        );
+
+    await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    await waitFor(() => !api.chat.isOpen(sessionId), 5000, 'chat tab closed');
+    // Ensure editor group One exists so ViewColumn.Two stays a distinct group.
+    const doc = await vscode.workspace.openTextDocument({ content: 'anchor' });
+    await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+
+    // Simulate an un-deserialized background tab in editor group Two.
+    const stale = vscode.window.createWebviewPanel(
+      CHAT_VIEW_TYPE,
+      'un-deserialized',
+      { viewColumn: vscode.ViewColumn.Two, preserveFocus: true },
+      {},
+    );
+    let staleDisposed = false;
+    stale.onDidDispose(() => {
+      staleDisposed = true;
+    });
+    await waitFor(
+      () => chatTabsIn(vscode.ViewColumn.Two).length === 1,
+      5000,
+      'un-deserialized tab in column two',
+    );
+    await api.workspaceState.update(OPEN_CHAT_TABS_KEY, {
+      groups: [{ viewColumn: vscode.ViewColumn.Two, sessionIds: [sessionId] }],
+    });
+    await api.workspaceState.update(CHAT_DRAFTS_KEY, {
+      [sessionId]: 'unsent draft before reload',
+    });
+    api.chat.rehydrateTabs();
+    assert.equal(api.chat.isOpen(sessionId), true, 'pending tab counts as open');
+    assert.equal(api.chat.panelFor(sessionId), undefined, 'not deserialized yet');
+
+    // Opening the session replaces the un-deserialized tab in the same editor group (no duplicate)
+    // and restores the mirrored unsent composer draft.
+    api.chat.open(sessionId);
+    await waitFor(() => staleDisposed, 5000, 'un-deserialized tab closed');
+    await waitFor(
+      () => api.chat.panelFor(sessionId)?.viewColumn === vscode.ViewColumn.Two,
+      5000,
+      'live tab opened in column two',
+    );
+    await waitFor(
+      () => rendered(sessionId)?.input === 'unsent draft before reload',
+      10_000,
+      'unsent draft restored into replacement chat tab',
+    );
+    assert.equal(chatTabsIn(vscode.ViewColumn.Two).length, 1, 'no duplicate chat tab');
+
+    // Fallback: if restore() ever receives a duplicate panel, it disposes it and reveals the live tab.
+    await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+    await waitFor(() => api.chat.activeChat() === undefined, 5000, 'chat inactive');
+    const duplicate = vscode.window.createWebviewPanel(
+      CHAT_VIEW_TYPE,
+      'duplicate',
+      vscode.ViewColumn.One,
+      {},
+    );
+    let dupDisposed = false;
+    duplicate.onDidDispose(() => {
+      dupDisposed = true;
+    });
+    assert.equal(api.chat.restore(duplicate, { sessionId }), false);
+    assert.equal(dupDisposed, true, 'duplicate panel disposed');
+    await waitFor(() => api.chat.activeChat() === sessionId, 5000, 'existing live tab revealed');
   });
 });

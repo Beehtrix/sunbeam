@@ -10,12 +10,16 @@ import type { TemplateVars } from '../harness/resolve';
 import { findExecutable } from '../harness/localCli';
 import {
   expandMcpServer,
+  layerManagedServers,
   mergeMcpServers,
   parseMcpServers,
+  selectMcpServers,
+  type McpSelection,
   passesMcpJson,
   toSpec,
   type McpServerEntry,
   type McpServerMap,
+  type McpServerSource,
   type SkippedMcpServer,
 } from './mcpServers';
 
@@ -29,6 +33,10 @@ export interface ResolveMcpInput {
   readMcpJson: boolean | undefined;
   /** Raw `sunbeam.mcpServers`: user and workspace scope layered by whole entry (`layerMcpServerSettings`). */
   globalServers: unknown;
+  /** #159: the raw managed servers (kept in `globalState`); they replace settings entries of the same name. */
+  managedServers?: unknown;
+  /** #159: the session's selection of user, workspace and managed servers; default: the default set. */
+  selection?: McpSelection | undefined;
   /** The session's working directory: where `.mcp.json` is read and relative commands resolve. */
   cwd: string;
   /** Template variables; `env` is also searched for `PATH`. */
@@ -87,6 +95,8 @@ export function mcpJsonHash(servers: unknown): string {
 export interface ResolvedMcpServers {
   servers: McpServerSpec[];
   skipped: SkippedMcpServer[];
+  /** #159: where each sent server came from, by name (Session Info). */
+  sources?: Record<string, McpServerSource> | undefined;
 }
 
 async function readMcpJsonServers(
@@ -167,7 +177,14 @@ export async function resolveMcpServers(
   const layers: McpServerMap[] = [];
   if (passesMcpJson(input.harnessId, input.readMcpJson))
     layers.push(await readMcpJsonServers(input.cwd, deps, input.platform));
-  layers.push(parseMcpServers(input.globalServers, 'sunbeam.mcpServers', 'settings', deps.warn));
+  const { selected, missing } = selectMcpServers(
+    layerManagedServers(
+      parseMcpServers(input.globalServers, 'sunbeam.mcpServers', 'settings', deps.warn),
+      parseMcpServers(input.managedServers, 'managed MCP servers', 'managed', deps.warn),
+    ),
+    input.selection ?? 'default',
+  );
+  layers.push(selected);
   layers.push(
     parseMcpServers(
       input.harnessServers,
@@ -178,13 +195,22 @@ export async function resolveMcpServers(
   );
 
   const servers: McpServerSpec[] = [];
-  const skipped: SkippedMcpServer[] = [];
-  for (const raw of mergeMcpServers(...layers)) {
+  const merged = mergeMcpServers(...layers);
+  // A Custom name that `.mcp.json` or the harness supplies is not missing.
+  const skipped: SkippedMcpServer[] = missing
+    .filter((name) => !merged.some((e) => e.name === name))
+    .map((name) => ({
+      name,
+      reason: 'no MCP server of this name is configured (chosen in a Custom list)',
+    }));
+  for (const raw of merged) {
     const entry: McpServerEntry = expandMcpServer(raw, input.vars);
     if (entry.transport === 'stdio') {
       const command = await absoluteCommand(entry.command, input, deps);
       if (!command) {
-        skipped.push({ name: entry.name, reason: `command "${entry.command}" not found on PATH` });
+        // The command as configured, not expanded: an `${env:…}` value is never shown (#159 review).
+        const shown = raw.transport === 'stdio' ? raw.command : entry.command;
+        skipped.push({ name: entry.name, reason: `command "${shown}" not found on PATH` });
         continue;
       }
       servers.push(toSpec({ ...entry, command }));
@@ -192,5 +218,5 @@ export async function resolveMcpServers(
       servers.push(toSpec(entry));
     }
   }
-  return { servers, skipped };
+  return { servers, skipped, sources: Object.fromEntries(merged.map((e) => [e.name, e.source])) };
 }

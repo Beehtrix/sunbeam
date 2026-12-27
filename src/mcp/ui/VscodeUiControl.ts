@@ -3,6 +3,8 @@
  * and service, the chat tabs, the link service and the Sessions panel. Every view change goes through the same
  * objects the panels use; nothing here talks to an ACP connection.
  */
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { type HarnessRegistry } from '../../harness/HarnessRegistry';
 import {
   type BranchGraphOutcome,
@@ -31,7 +33,7 @@ import {
 export interface VscodeUiControlDeps {
   store: SessionStore;
   sessions: Pick<SessionService, 'rename' | 'setArchived' | 'setGroup'>;
-  registry: Pick<HarnessRegistry, 'getAll' | 'get'>;
+  registry: Pick<HarnessRegistry, 'getEnabled' | 'get'>;
   library: PromptLibrary;
   editors: Pick<PromptLibraryEditors, 'propose'>;
   links: Pick<LinkService, 'openLocation' | 'openFileDiff' | 'openAllChanges' | 'openBranchGraph'>;
@@ -83,28 +85,31 @@ export class VscodeUiControl implements UiControlPort {
 
   sessions(): SessionInfo[] {
     const { store, registry } = this.d;
-    return store
-      .topLevel()
-      .filter((s) => !s.record.temporary)
-      .map((s) => ({
-        id: s.id,
-        title: sessionTitle(s),
-        harnessId: s.record.harnessId,
-        harness:
-          s.agentInfo?.title ??
-          s.agentInfo?.name ??
-          registry.get(s.record.harnessId)?.displayName ??
-          s.record.harnessId,
-        state: store.aggregateState(s.id) ?? 'unknown',
-        connected: s.connected,
-        cwd: s.record.cwd,
-        additionalDirectories: [...s.record.additionalDirectories],
-        branch: s.branch,
-        model: modelLabel(s),
-        archived: s.record.archived,
-        group: s.record.group,
-        temporaryRuns: this.d.temporaryRunsFor(s.id),
-      }));
+    return (
+      store
+        .topLevel()
+        // Temporary and delegate sessions (#134, #29) are driven by their own tools, not these.
+        .filter((s) => !s.record.temporary && !s.record.delegate)
+        .map((s) => ({
+          id: s.id,
+          title: sessionTitle(s),
+          harnessId: s.record.harnessId,
+          harness:
+            s.agentInfo?.title ??
+            s.agentInfo?.name ??
+            registry.get(s.record.harnessId)?.displayName ??
+            s.record.harnessId,
+          state: store.aggregateState(s.id) ?? 'unknown',
+          connected: s.connected,
+          cwd: s.record.cwd,
+          additionalDirectories: [...s.record.additionalDirectories],
+          branch: s.branch,
+          model: modelLabel(s),
+          archived: s.record.archived,
+          group: s.record.group,
+          temporaryRuns: this.d.temporaryRunsFor(s.id),
+        }))
+    );
   }
 
   originOf(id: string): string | undefined {
@@ -133,7 +138,7 @@ export class VscodeUiControl implements UiControlPort {
   }
 
   harnesses(): HarnessChoice[] {
-    return this.d.registry.getAll().map((h) => ({
+    return this.d.registry.getEnabled().map((h) => ({
       id: h.id,
       name: h.displayName,
       presets: (h.startPresets ?? []).map((p) => ({ id: p.id, label: p.label })),
@@ -146,6 +151,15 @@ export class VscodeUiControl implements UiControlPort {
 
   openFile(file: string, line: number | undefined): Promise<void> {
     return this.d.links.openLocation(file, line);
+  }
+
+  sendFiles(sessionId: string, files: readonly string[], caption: string | undefined): boolean {
+    const blocks = files.map((file) => ({
+      type: 'resource_link',
+      uri: pathToFileURL(file).href,
+      name: path.basename(file),
+    }));
+    return this.d.store.addSentFiles(sessionId, blocks, caption);
   }
 
   openFileDiff(sessionId: string, file: string): Promise<FileDiffOutcome> {

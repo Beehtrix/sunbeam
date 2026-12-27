@@ -2,13 +2,16 @@
 import {
   type RenderedComposer,
   type RenderedImages,
+  type RenderedFileCard,
   type RenderedItem,
   type RenderedMarkdown,
   type RenderedScroll,
   type RenderedSuggestions,
   type RenderedTheme,
   type RenderedToolGroup,
+  type RenderedUsage,
   type RenderedButton,
+  type FileCardAction,
   type RenderedHeaderToggle,
   type RenderedTooltip,
   type WebviewMessage,
@@ -19,8 +22,27 @@ import {
   type RenderedPromptEditor,
 } from './webview/promptEditorProtocol';
 
+const FILE_CARD_ACTIONS: ReadonlySet<FileCardAction> = new Set<FileCardAction>([
+  'preview',
+  'open',
+  'openSide',
+  'openDefault',
+  'saveAs',
+  'revealExplorer',
+  'revealOs',
+  'copyPath',
+]);
+
+/** Fix Selected (#164): more indices than any review has findings is not a real request. */
+const MAX_FINDING_INDICES = 1000;
+
 export function isString(v: unknown): v is string {
   return typeof v === 'string';
+}
+
+/** A finding fingerprint as the host renders it (#164): short, so a forged one cannot be large. */
+function isFingerprint(v: unknown): v is string {
+  return isString(v) && v.length > 0 && v.length <= 64;
 }
 
 /** Checks a webview message's shape (the webview is untrusted input). */
@@ -34,6 +56,7 @@ export function parseWebviewMessage(raw: unknown): WebviewMessage | undefined {
     case 'mentionFile':
     case 'dictate':
     case 'review':
+    case 'reviewCommittee':
     case 'openInfo':
     case 'openLog':
     case 'toggleToolCalls':
@@ -70,6 +93,10 @@ export function parseWebviewMessage(raw: unknown): WebviewMessage | undefined {
     case 'applySetting':
     case 'editPrompt':
       return isString(m['text']) ? { type: m['type'], text: m['text'] } : undefined;
+    case 'resetSession':
+      return isString(m['draft']) ? { type: 'resetSession', draft: m['draft'] } : undefined;
+    case 'draft':
+      return isString(m['text']) ? { type: 'draft', text: m['text'] } : undefined;
     case 'removeAttachment':
     case 'editQueued':
     case 'removeQueued':
@@ -83,12 +110,35 @@ export function parseWebviewMessage(raw: unknown): WebviewMessage | undefined {
         Number.isInteger(m['index'])
         ? { type: m['type'], toolCallId: m['toolCallId'], index: m['index'] }
         : undefined;
-    case 'openFinding':
     case 'fixFinding':
+      return isString(m['itemId']) &&
+        typeof m['index'] === 'number' &&
+        Number.isInteger(m['index']) &&
+        isFingerprint(m['key'])
+        ? { type: 'fixFinding', itemId: m['itemId'], index: m['index'], key: m['key'] }
+        : undefined;
+    case 'openFinding':
     case 'openTurnFile':
       return isString(m['itemId']) && typeof m['index'] === 'number' && Number.isInteger(m['index'])
         ? { type: m['type'], itemId: m['itemId'], index: m['index'] }
         : undefined;
+    case 'fixFindings': {
+      const { itemId, indices, keys } = m;
+      if (
+        !isString(itemId) ||
+        !Array.isArray(keys) ||
+        keys.length === 0 ||
+        keys.length > MAX_FINDING_INDICES ||
+        !keys.every(isFingerprint)
+      )
+        return undefined;
+      if (indices === undefined) return { type: 'fixFindings', itemId, keys };
+      return Array.isArray(indices) &&
+        indices.length === keys.length &&
+        indices.every((i) => typeof i === 'number' && Number.isInteger(i) && i >= 0)
+        ? { type: 'fixFindings', itemId, indices: indices as number[], keys }
+        : undefined;
+    }
     case 'openTemporary':
     case 'cancelTemporary':
       return isString(m['itemId']) ? { type: m['type'], itemId: m['itemId'] } : undefined;
@@ -139,6 +189,21 @@ export function parseWebviewMessage(raw: unknown): WebviewMessage | undefined {
       return Array.isArray(m['uris'])
         ? { type: 'dropUris', uris: m['uris'].filter(isString) }
         : undefined;
+    case 'fileAction':
+      return isString(m['itemId']) &&
+        typeof m['index'] === 'number' &&
+        Number.isInteger(m['index']) &&
+        isString(m['ref']) &&
+        isString(m['action']) &&
+        FILE_CARD_ACTIONS.has(m['action'] as FileCardAction)
+        ? {
+            type: 'fileAction',
+            itemId: m['itemId'],
+            index: m['index'],
+            ref: m['ref'],
+            action: m['action'] as FileCardAction,
+          }
+        : undefined;
     case 'openImage':
       return isString(m['mimeType']) && isString(m['data'])
         ? { type: 'openImage', mimeType: m['mimeType'], data: m['data'] }
@@ -157,9 +222,16 @@ export function parseWebviewMessage(raw: unknown): WebviewMessage | undefined {
             composerVisible: m['composerVisible'] === true,
             composerEnabled: m['composerEnabled'] === true,
             queued: Array.isArray(m['queued']) ? m['queued'].map(String) : [],
+            promptSuggestion:
+              typeof m['promptSuggestion'] === 'string' ? m['promptSuggestion'] : '',
             banner: String(m['banner']),
             scroll: parseScroll(m['scroll']),
             settings: Array.isArray(m['settings']) ? m['settings'].map(String) : [],
+            // Test mode only, recorded as is (like `items`).
+            usage:
+              typeof m['usage'] === 'object' && m['usage'] !== null
+                ? (m['usage'] as RenderedUsage)
+                : undefined,
             theme: parseTheme(m['theme']),
             toolGroups: Array.isArray(m['toolGroups'])
               ? (m['toolGroups'] as RenderedToolGroup[])
@@ -178,6 +250,7 @@ export function parseWebviewMessage(raw: unknown): WebviewMessage | undefined {
             suggestions: parseSuggestions(m['suggestions']),
             input: typeof m['input'] === 'string' ? m['input'] : '',
             inputFocused: m['inputFocused'] === true,
+            inputCaret: typeof m['inputCaret'] === 'number' ? m['inputCaret'] : 0,
             inputHint: typeof m['inputHint'] === 'string' ? m['inputHint'] : '',
             attachments: Array.isArray(m['attachments']) ? m['attachments'].filter(isString) : [],
             composerNotice: isString(m['composerNotice']) ? m['composerNotice'] : '',
@@ -186,9 +259,14 @@ export function parseWebviewMessage(raw: unknown): WebviewMessage | undefined {
               typeof m['images'] === 'object' && m['images'] !== null
                 ? (m['images'] as RenderedImages)
                 : undefined,
+            // Test mode only, recorded as is (like `items`).
+            fileCards: Array.isArray(m['fileCards'])
+              ? (m['fileCards'] as RenderedFileCard[])
+              : undefined,
             untitledButtons: Array.isArray(m['untitledButtons'])
               ? m['untitledButtons'].map(String)
               : [],
+            findingState: Array.isArray(m['findingState']) ? m['findingState'].map(String) : [],
             // Test mode only, recorded as is (like `items`).
             markdown:
               typeof m['markdown'] === 'object' && m['markdown'] !== null
@@ -285,6 +363,10 @@ export function parsePromptMessage(raw: unknown): PromptWebviewMessage | undefin
         : undefined;
     case 'setFormat':
       return isPromptFormat(m['format']) ? { type: 'setFormat', format: m['format'] } : undefined;
+    case 'draft':
+      return isString(m['text']) && isPromptFormat(m['format'])
+        ? { type: 'draft', text: m['text'], format: m['format'] }
+        : undefined;
     case 'testAck':
       return typeof m['seq'] === 'number' ? { type: 'testAck', seq: m['seq'] } : undefined;
     case 'rendered':

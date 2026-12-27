@@ -7,12 +7,14 @@
  * `session/prompt` it runs the scenario's `prompt` steps for the negotiated version: scripted session updates,
  * permission / elicitation requests and (v1) fs / terminal requests. Results of client-served requests are
  * echoed back as `agent_message_chunk` text (`permission:<optionId>`, `read:<content>`, …) so tests can check them.
- * Strings in steps may use `${cwd}` and `${sessionId}`.
+ * Strings in steps may use `${cwd}`, `${cwdUri}` (the folder as a `file:` URI, right on every platform) and
+ * `${sessionId}`.
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { isAbsolute } from 'node:path';
 import { Readable, Writable } from 'node:stream';
+import { pathToFileURL } from 'node:url';
 // Unstable entries: their request schemas keep initial `configOptions` (#28), which the stable ones strip.
 import * as v1 from '@agentclientprotocol/sdk/unstable';
 import * as v2 from '@agentclientprotocol/sdk/experimental/v2/unstable';
@@ -109,6 +111,17 @@ export interface Scenario {
   /** v1 config options returned by `session/new`; `session/set_config_option` updates and returns them. */
   configOptions?: Json[] | undefined;
   /**
+   * #212: config options after switching to a model (v1), by model value: `session/set_config_option` for the
+   * `model`-category option replaces the session's options with a copy of the entry (its model set to the value).
+   */
+  configByModel?: Record<string, Json[]> | undefined;
+  /** #213: option ids whose value the session keeps across model switches (like Claude Agent's mode). */
+  keepOnModelSwitch?: string[] | undefined;
+  /** #213: values a switch to the model forces, by model value then option id (Claude Agent: Haiku drops `auto`). */
+  driftByModel?: Record<string, Record<string, Json>> | undefined;
+  /** #212: `session/set_config_option` answers with an empty option list (and sends no update). */
+  configAnswerEmpty?: boolean | undefined;
+  /**
    * Advertise initial `configOptions` (#28; v1 `sessionCapabilities.options`, v2 `session.options`). `session/new`
    * then applies them to `configOptions` in order, skipping unknown ids.
    */
@@ -132,6 +145,8 @@ export interface Scenario {
   steering?: boolean | undefined;
   /** v1: `_session/steering` fails (the agent rejects the steer). */
   steeringError?: boolean | undefined;
+  /** v1: refuses a prompt that starts with `/clear`, `/reset` or `/new` as Claude Agent ACP 0.117 does (#178). */
+  refuseClear?: boolean | undefined;
   /**
    * Advertise `systemPrompt` (#55; v1 `sessionCapabilities.systemPrompt`, v2 `session.systemPrompt`), append mode
    * only. Without it, a setup request carrying `systemPrompt` fails with -32602, as do `override` and empty content.
@@ -150,6 +165,15 @@ export interface Scenario {
    * with this text in `data.details` (`${sessionId}` is expanded).
    */
   resumeError?: string | undefined;
+  /** Ignores `session/cancel`: a prompt waiting for a cancel never ends (an agent that hangs, #29). */
+  ignoreCancel?: boolean | undefined;
+  /** #212: never answers `initialize` (v1): an agent that hangs while starting. */
+  initializeHangs?: boolean | undefined;
+  /**
+   * #88: follow-up prompts sent as `prompt_suggestions_update` at the end of each turn, only when the client
+   * advertised `session.promptSuggestions` (as the draft requires).
+   */
+  promptSuggestions?: string[] | undefined;
 }
 
 const scenarioPath = process.argv[2];
@@ -159,6 +183,15 @@ if (!scenarioPath) {
 }
 const scenario = JSON.parse(readFileSync(scenarioPath, 'utf8')) as Scenario;
 if (scenario.stderr) process.stderr.write(`${scenario.stderr}\n`);
+// #212: tests that must see whether the process ended read its PID from here.
+const pidFile = process.env['MOCK_AGENT_PID_FILE'];
+if (pidFile) writeFileSync(pidFile, String(process.pid));
+// #213: an agent that takes a while to shut down (flushing its session store): SIGTERM exits after this delay.
+const exitDelayMs = Number(process.env['MOCK_AGENT_EXIT_DELAY_MS'] ?? 0);
+if (exitDelayMs > 0)
+  process.on('SIGTERM', () => {
+    setTimeout(() => process.exit(0), exitDelayMs);
+  });
 
 const sessions = new Map<
   string,
@@ -222,7 +255,7 @@ async function runSteps(
   signal: AbortSignal,
 ): Promise<void> {
   const session = sessions.get(sessionId)!;
-  const vars = { cwd: session.cwd, sessionId };
+  const vars = { cwd: session.cwd, cwdUri: pathToFileURL(session.cwd).href, sessionId };
   const steps = expand((version === 1 ? scenario.prompt.v1 : scenario.prompt.v2) ?? [], vars);
   const say = (text: string) =>
     peer.notify('session/update', {
@@ -423,12 +456,18 @@ function v2Capabilities(): Json {
 }
 
 interface ToolResult {
-  content?: { type: string; text?: string }[];
+  content?: { type: string; text?: string; data?: string; mimeType?: string }[];
   isError?: boolean;
 }
 
 function describeToolResult(transport: string, result: ToolResult | undefined): string {
-  let text = result?.content?.find((c) => c.type === 'text')?.text ?? '';
+  const image = result?.content?.find((c) => c.type === 'image');
+  // #71: an image result (a browser screenshot) is described by its type and size.
+  let text =
+    result?.content?.find((c) => c.type === 'text')?.text ??
+    (image
+      ? `[image ${image.mimeType ?? '?'} ${Buffer.from(image.data ?? '', 'base64').length} bytes]`
+      : '');
   try {
     text = JSON.stringify(JSON.parse(text));
   } catch {
@@ -663,7 +702,11 @@ function afterSetup(
   cwd: string,
   steps = scenario.afterSetup,
 ): void {
-  const updates = expand((version === 1 ? steps?.v1 : steps?.v2) ?? [], { cwd, sessionId });
+  const updates = expand((version === 1 ? steps?.v1 : steps?.v2) ?? [], {
+    cwd,
+    cwdUri: pathToFileURL(cwd).href,
+    sessionId,
+  });
   if (!updates.length) return;
   setTimeout(() => {
     void (async () => {
@@ -677,15 +720,40 @@ function afterSetup(
 
 // ---------------- v1 ----------------
 
-const v1Agent = v1
-  .agent({ name: 'mock-agent-v1' })
-  .onRequest(v1.methods.agent.initialize, () => ({
+/** #88: the client advertised `session.promptSuggestions` in `initialize`. */
+let clientTakesSuggestions = false;
+
+/** #88: the scenario's suggestions after a turn, when the client takes them. */
+async function sendSuggestions(notify: (update: Json) => Promise<void>): Promise<void> {
+  if (!scenario.promptSuggestions || !clientTakesSuggestions) return;
+  await notify({
+    sessionUpdate: 'prompt_suggestions_update',
+    suggestions: scenario.promptSuggestions.map((text) => ({ prompt: [{ type: 'text', text }] })),
+  });
+}
+
+/** v1 `initialize` answer; never comes with `initializeHangs` (#212). */
+async function v1Initialized() {
+  if (scenario.initializeHangs) await new Promise<never>(() => undefined);
+  return {
     protocolVersion: scenario.misreportVersion ? 2 : 1,
     agentInfo: scenario.agentInfo ?? { name: 'mock-agent', title: 'Mock Agent', version: '1.0.0' },
     agentCapabilities: v1Capabilities(),
     authMethods: (scenario.authMethods ?? []) as v1.AuthMethod[],
     ...(scenario.steering ? { _meta: { steering: { supported: true } } } : {}),
-  }))
+  };
+}
+
+function isSet(value: unknown): boolean {
+  return value !== undefined && value !== null;
+}
+
+const v1Agent = v1
+  .agent({ name: 'mock-agent-v1' })
+  .onRequest(v1.methods.agent.initialize, async ({ params }) => {
+    clientTakesSuggestions = isSet(params.clientCapabilities?.session?.promptSuggestions);
+    return v1Initialized();
+  })
   .onRequest(v1.methods.agent.authenticate, () => {
     authenticated = true;
     return {};
@@ -778,9 +846,30 @@ const v1Agent = v1
   .onRequest(v1.methods.agent.session.setMode, () => ({}))
   .onRequest(v1.methods.agent.session.setConfigOption, ({ params }) => {
     // Update the tracked option and answer with the full set (the client replaces its options with it).
-    const config = sessions.get(params.sessionId)?.config ?? [];
+    const session = sessions.get(params.sessionId);
+    let config = session?.config ?? [];
     const option = config.find((o) => o['id'] === params.configId);
-    if (option) option['currentValue'] = params.value;
+    const perModel =
+      option?.['category'] === 'model' ? scenario.configByModel?.[String(params.value)] : undefined;
+    if (session && perModel) {
+      const previous = session.config;
+      config = JSON.parse(JSON.stringify(perModel)) as Json[];
+      for (const id of scenario.keepOnModelSwitch ?? []) {
+        const kept = previous?.find((o) => o['id'] === id);
+        const next = config.find((o) => o['id'] === id);
+        if (kept && next) next['currentValue'] = kept['currentValue'];
+      }
+      for (const [id, value] of Object.entries(
+        scenario.driftByModel?.[String(params.value)] ?? {},
+      )) {
+        const next = config.find((o) => o['id'] === id);
+        if (next) next['currentValue'] = value;
+      }
+      session.config = config;
+    }
+    const target = config.find((o) => o['id'] === params.configId);
+    if (target) target['currentValue'] = params.value;
+    if (scenario.configAnswerEmpty) return { configOptions: [] };
     return { configOptions: config as unknown as v1.SessionConfigOption[] };
   })
   .onRequest(v1.methods.agent.session.prompt, async ({ params, client }) => {
@@ -788,6 +877,14 @@ const v1Agent = v1
     const session = sessions.get(params.sessionId);
     if (!session) throw v1.RequestError.sessionNotFound(params.sessionId);
     session.lastPrompt = params.prompt;
+    const last = params.prompt.at(-1);
+    const clear =
+      last?.type === 'text' ? /^\/(clear|reset|new)(?!\S)/.exec(last.text)?.[1] : undefined;
+    if (scenario.refuseClear && clear)
+      throw v1.RequestError.invalidRequest(
+        undefined,
+        `/${clear} would start a new conversation that this session can't follow. Start a new session to clear the context.`,
+      );
     const reply = commandReply(params.prompt);
     if (reply !== undefined) {
       await client.notify('session/update', {
@@ -802,6 +899,13 @@ const v1Agent = v1
     };
     await runSteps(1, client, params.sessionId, controller.signal);
     session.cancel = undefined;
+    if (!controller.signal.aborted)
+      await sendSuggestions((update) =>
+        client.notify('session/update', {
+          sessionId: params.sessionId,
+          update: update as v1.SessionUpdate,
+        }),
+      );
     return {
       stopReason: controller.signal.aborted
         ? 'cancelled'
@@ -809,7 +913,7 @@ const v1Agent = v1
     };
   })
   .onNotification(v1.methods.agent.session.cancel, ({ params }) =>
-    sessions.get(params.sessionId)?.cancel?.(),
+    scenario.ignoreCancel ? undefined : sessions.get(params.sessionId)?.cancel?.(),
   )
   .onRequest(
     '_session/steering',
@@ -841,14 +945,21 @@ const v1Agent = v1
 
 // ---------------- v2 ----------------
 
-const v2Agent = v2
-  .agent({ name: 'mock-agent-v2' })
-  .onRequest(v2.methods.agent.initialize, () => ({
+function v2Initialized() {
+  return {
     protocolVersion: 2,
     info: scenario.agentInfo ?? { name: 'mock-agent', title: 'Mock Agent', version: '2.0.0' },
     capabilities: v2Capabilities(),
     authMethods: (scenario.authMethods ?? []) as v2.AuthMethod[],
-  }))
+  };
+}
+
+const v2Agent = v2
+  .agent({ name: 'mock-agent-v2' })
+  .onRequest(v2.methods.agent.initialize, ({ params }) => {
+    clientTakesSuggestions = isSet(params.capabilities?.session?.promptSuggestions);
+    return v2Initialized();
+  })
   .onRequest(v2.methods.agent.auth.login, () => {
     authenticated = true;
     return {};
@@ -964,6 +1075,7 @@ const v2Agent = v2
         });
       else await runSteps(2, client, params.sessionId, controller.signal);
       session.cancel = undefined;
+      if (!controller.signal.aborted) await sendSuggestions(notify);
       await notify({
         sessionUpdate: 'state_update',
         state: 'idle',
@@ -973,7 +1085,7 @@ const v2Agent = v2
     return { messageId };
   })
   .onNotification(v2.methods.agent.session.cancel, ({ params }) =>
-    sessions.get(params.sessionId)?.cancel?.(),
+    scenario.ignoreCancel ? undefined : sessions.get(params.sessionId)?.cancel?.(),
   );
 
 // ---------------- wiring ----------------

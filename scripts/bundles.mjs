@@ -88,5 +88,57 @@ export function shippedBundles(production) {
       loader: { '.ttf': 'file', '.woff': 'file' },
       assetNames: '[name]',
     },
+    {
+      // Manage Harnesses (#160): a fifth webview (a plain form, no CodeMirror), same sandbox rules; styles land in
+      // dist/harnessManager.css.
+      ...nodeOptions(production),
+      platform: 'browser',
+      format: 'iife',
+      target: 'es2022',
+      external: [],
+      entryPoints: ['src/chat/webview/harnessManager.ts'],
+      outfile: 'dist/harnessManager.js',
+      loader: { '.ttf': 'file', '.woff': 'file' },
+      assetNames: '[name]',
+    },
+    {
+      // Manage MCP Servers (#159 PR B): a plain form like Manage Harnesses, same sandbox rules; styles land in
+      // dist/mcpManager.css.
+      ...nodeOptions(production),
+      platform: 'browser',
+      format: 'iife',
+      target: 'es2022',
+      external: [],
+      entryPoints: ['src/chat/webview/mcpManager.ts'],
+      outfile: 'dist/mcpManager.js',
+      loader: { '.ttf': 'file', '.woff': 'file' },
+      assetNames: '[name]',
+    },
+    {
+      // Manage Presets (#237): a seventh webview (a plain form, like Manage Harnesses), same sandbox rules; styles
+      // land in dist/presetManager.css.
+      ...nodeOptions(production),
+      platform: 'browser',
+      format: 'iife',
+      target: 'es2022',
+      external: [],
+      entryPoints: ['src/chat/webview/presetManager.ts'],
+      outfile: 'dist/presetManager.js',
+      loader: { '.ttf': 'file', '.woff': 'file' },
+      assetNames: '[name]',
+    },
+    {
+      // Quota panel (#183): a sixth webview (a side bar view), same sandbox rules; styles land in
+      // dist/quotaPanel.css.
+      ...nodeOptions(production),
+      platform: 'browser',
+      format: 'iife',
+      target: 'es2022',
+      external: [],
+      entryPoints: ['src/chat/webview/quotaPanel.ts'],
+      outfile: 'dist/quotaPanel.js',
+      loader: { '.ttf': 'file', '.woff': 'file' },
+      assetNames: '[name]',
+    },
   ];
 }

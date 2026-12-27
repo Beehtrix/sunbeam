@@ -4,10 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { AcpConnection } from '../../src/acp/AcpConnection';
 import { TrafficLog } from '../../src/acp/TrafficLog';
+import { chatView, composerDisabledReason } from '../../src/chat/chatPresentation';
 import { LEGACY_MODE_OPTION_ID } from '../../src/model/config';
 import { RecordPersistence, TranscriptCache } from '../../src/model/persistence';
 import { dumpStore } from '../../src/model/serialize';
-import { SessionService } from '../../src/model/SessionService';
+import { SessionService, type SessionServiceOptions } from '../../src/model/SessionService';
 import { SessionStore } from '../../src/model/SessionStore';
 import { TrackingBroker } from '../../src/model/TrackingBroker';
 import { type SubagentNode } from '../../src/model/types';
@@ -37,6 +38,7 @@ function rig(
   preferV2 = false,
   /** A base-ref lookup that takes this long (the real one runs git after `session/new`). */
   baseRefDelayMs?: number,
+  extra: Partial<SessionServiceOptions> = {},
 ): Rig {
   const logger = new MemoryLogger();
   const store = new SessionStore({ logger, debounceMs: 5, worktreeProbe: new FsWorktreeProbe() });
@@ -71,6 +73,7 @@ function rig(
               ),
           },
         }),
+    ...extra,
     connections: {
       connect: async (harnessId, cwd) => {
         const c = await AcpConnection.start({
@@ -210,6 +213,218 @@ suite('SessionService against the mock agent', function () {
     assert.deepEqual(node.usage?.cost, { amount: 0.01, currency: 'USD' });
   });
 
+  test('#178: /clear the agent would refuse starts a replacement instead of a prompt', async () => {
+    const calls: [string, string, string][] = [];
+    r = rig(dir, 'clear-refused', false, undefined, {
+      newConversation: (id, firstPrompt, how) => {
+        calls.push([id, firstPrompt, how]);
+        return Promise.resolve();
+      },
+    });
+    const session = await r.service.startSession('mock', dir);
+    const result = await r.service.prompt(session.id, '/clear  now fix the tests ', [], {
+      userInput: true,
+    });
+    assert.equal(result.stopReason, 'end_turn');
+    assert.deepEqual(calls, [[session.id, 'now fix the tests', 'intercepted']]);
+    await r.service.submit(session.id, '/reset');
+    assert.deepEqual(calls[1], [session.id, '', 'intercepted']);
+    r.store.flush();
+    const node = r.store.getSession(session.id)!;
+    assert.equal(node.transcript.length, 0, 'nothing was sent or shown');
+    assert.equal(node.state, 'idle');
+    // Not a command: `/clearly` and a command after leading text go to the agent.
+    await r.service.prompt(session.id, '/clearly done');
+    assert.equal(calls.length, 2);
+  });
+
+  test("#178: the agent's own /clear command is not intercepted", async () => {
+    const calls: string[] = [];
+    r = rig(dir, 'clear-refused', false, undefined, {
+      newConversation: (_id, _firstPrompt, how) => {
+        calls.push(how);
+        return Promise.resolve();
+      },
+    });
+    const session = await r.service.startSession('mock', dir);
+    r.store.apply(session.id, [{ type: 'CommandsChanged', commands: [{ name: 'clear' }] }]);
+    r.store.flush();
+    // Sent to the agent (this mock refuses it anyway, so the refusal path offers a new session).
+    await r.service.submit(session.id, '/clear');
+    await waitFor(() => calls.length === 1, 2000, 'offer');
+    assert.deepEqual(calls, ['refused']);
+  });
+
+  test('#178: another agent refusing /clear offers a new session instead of an error', async () => {
+    const calls: [string, string, string][] = [];
+    r = rig(dir, 'clear-refused-other', false, undefined, {
+      newConversation: (id, firstPrompt, how) => {
+        calls.push([id, firstPrompt, how]);
+        return Promise.resolve();
+      },
+    });
+    const session = await r.service.startSession('mock', dir);
+    const result = await r.service.prompt(session.id, '/new go on', [], { userInput: true });
+    assert.equal(result.stopReason, 'refusal');
+    await waitFor(() => calls.length === 1, 2000, 'offer');
+    assert.deepEqual(calls, [[session.id, 'go on', 'refused']]);
+  });
+
+  test('#178: startup commands and initial prompts are never intercepted', async () => {
+    const calls: string[] = [];
+    r = rig(dir, 'clear-refused', false, undefined, {
+      newConversation: (id) => {
+        calls.push(id);
+        return Promise.resolve();
+      },
+    });
+    const session = await r.service.startSession('mock', dir);
+    // As `runStartup` sends them: the agent's refusal is an error, and no replacement starts (no loop).
+    await assert.rejects(r.service.prompt(session.id, '/clear'), /can't follow/);
+    await assert.rejects(
+      r.service.runStartup(session.id, { initialPrompt: '/new' }),
+      /can't follow/,
+    );
+    assert.deepEqual(calls, []);
+  });
+
+  test('#178: while the replacement starts, prompts wait and a second /clear is ignored', async () => {
+    const calls: string[] = [];
+    let finish!: () => void;
+    r = rig(dir, 'clear-refused', false, undefined, {
+      newConversation: (_id, firstPrompt) => {
+        calls.push(firstPrompt);
+        return new Promise<void>((res) => {
+          finish = res;
+        });
+      },
+    });
+    const session = await r.service.startSession('mock', dir);
+    const clearing = r.service.submit(session.id, '/clear first');
+    await waitFor(() => calls.length === 1, 2000, 'replacement started');
+    await r.service.submit(session.id, 'do X');
+    await r.service.submit(session.id, '/clear again');
+    // Steering into the session being replaced queues too.
+    await r.service.steer(session.id, 'and Y');
+    r.store.flush();
+    const node = () => r!.store.getSession(session.id)!;
+    assert.deepEqual(
+      node().queuedPrompts.map((q) => q.text),
+      ['do X', 'and Y'],
+      'queued, not sent; the second /clear dropped',
+    );
+    assert.equal(node().transcript.length, 0, 'nothing reached the old session');
+    assert.deepEqual(calls, ['first']);
+    // #180: the composer is disabled meanwhile (what is typed would be lost with the tab).
+    assert.equal(node().replacing, true);
+    assert.equal(composerDisabledReason(node()), 'Starting a new session in place of this one…');
+    const composer = () =>
+      chatView({ store: r!.store, harnessDisplayName: () => undefined }, node()).composer;
+    assert.equal(composer().enabled, false);
+    // The hook did not replace the session (as when the launch fails): its queue drains normally.
+    finish();
+    await clearing;
+    assert.equal(node().replacing, undefined);
+    assert.equal(composerDisabledReason(node()), undefined);
+    assert.equal(composer().enabled, true);
+    await waitFor(() => node().queuedPrompts.length === 0, 5000, 'queue drained');
+  });
+
+  test('#178: takeQueuedPrompts hands over the queue without new-conversation commands', async () => {
+    r = rig(dir, 'clear-refused');
+    const session = await r.service.startSession('mock', dir);
+    r.store.enqueuePrompt(session.id, 'one', []);
+    r.store.enqueuePrompt(session.id, '/reset', []);
+    r.store.enqueuePrompt(session.id, 'two', [], 'Review');
+    const taken = r.service.takeQueuedPrompts(session.id);
+    assert.deepEqual(
+      taken.map((q) => q.text),
+      ['one', 'two'],
+    );
+    assert.equal(r.store.getSession(session.id)?.queuedPrompts.length, 0);
+    // Handed to the replacement, generated prompts keep their name (#231).
+    r.store.setPromptInFlight(session.id, true);
+    r.service.enqueuePrompts(session.id, taken);
+    assert.deepEqual(
+      r.store.getSession(session.id)?.queuedPrompts.map((q) => `${q.text}:${q.title ?? '-'}`),
+      ['one:-', 'two:Review'],
+    );
+    r.store.restoreQueue(session.id);
+  });
+
+  test('#180: handOff moves the queue and later input to the replacement, held until released', async () => {
+    r = rig(dir, 'clear-refused');
+    const old = await r.service.startSession('mock', dir);
+    const fresh = await r.service.startSession('mock', dir);
+    let finish!: () => void;
+    const replacing = r.service.whileReplacing(old.id, () => {
+      r!.store.enqueuePrompt(old.id, 'queued before', []);
+      r!.service.handOff(old.id, fresh.id);
+      return new Promise<void>((res) => {
+        finish = res;
+      });
+    });
+    // As a prompt editor still open on the old session would, while it closes.
+    await r.service.submit(old.id, 'sent while closing');
+    await r.service.steer(old.id, 'steered while closing');
+    await r.service.submit(old.id, '/clear');
+    r.store.flush();
+    const queued = (id: string) => r!.store.getSession(id)!.queuedPrompts.map((q) => q.text);
+    assert.deepEqual(queued(old.id), [], 'nothing left on the old session');
+    assert.deepEqual(
+      queued(fresh.id),
+      ['queued before', 'sent while closing', 'steered while closing'],
+      'all on the replacement, in order; the /clear dropped',
+    );
+    assert.equal(r.store.getSession(fresh.id)!.transcript.length, 0, 'held: nothing sent yet');
+    finish();
+    await replacing;
+    // The old session no longer redirects once the replacement ended; the new one is still held.
+    assert.equal(r.store.getSession(fresh.id)!.queuedPrompts.length, 3);
+    r.service.releaseHandOff(fresh.id);
+    await waitFor(() => queued(fresh.id).length === 0, 5000, 'drained after the release');
+  });
+
+  test('#178: a steered /clear during a turn is queued, not steered', async () => {
+    const calls: string[] = [];
+    r = rig(dir, 'clear-refused', false, undefined, {
+      newConversation: (_id, firstPrompt) => {
+        calls.push(firstPrompt);
+        return Promise.resolve();
+      },
+    });
+    const session = await r.service.startSession('mock', dir);
+    r.store.setPromptInFlight(session.id, true);
+    await r.service.steer(session.id, '/clear later');
+    r.store.flush();
+    assert.deepEqual(
+      r.store.getSession(session.id)?.queuedPrompts.map((q) => q.text),
+      ['/clear later'],
+    );
+    assert.equal(
+      r.store.getSession(session.id)?.transcript.length,
+      0,
+      'no steering notice, nothing sent',
+    );
+    r.store.setPromptInFlight(session.id, false);
+    await waitFor(() => calls.length === 1, 5000, 'replacement once the turn ended');
+    assert.deepEqual(calls, ['later']);
+  });
+
+  test("#178: copySettings gives the new session the old one's model", async () => {
+    r = rig(dir, 'clear-refused');
+    const a = await r.service.startSession('mock', dir);
+    await r.service.setConfig(a.id, 'model', 'sonnet');
+    const b = await r.service.startSession('mock', dir);
+    r.store.flush();
+    await r.service.copySettings(r.store.getSession(a.id)!, b.id);
+    r.store.flush();
+    assert.equal(
+      r.store.getSession(b.id)?.configOptions.find((o) => o.id === 'model')?.currentValue,
+      'sonnet',
+    );
+  });
+
   test('a /clear prompt empties the modified files (#41)', async () => {
     r = rig(dir, 'basic-v2', true);
     const session = await r.service.startSession('mock', dir);
@@ -261,6 +476,22 @@ suite('SessionService against the mock agent', function () {
     );
     assert.deepEqual(users(), ['first', 'second', 'third']);
     assert.deepEqual(r.store.getSession(session.id)?.queuedPrompts, []);
+  });
+
+  test('#248: a turn scope starts and ends with the turn that sends its prompt, also from the queue', async () => {
+    r = rig(dir, 'basic-v1');
+    const session = await r.service.startSession('mock', dir);
+    const events: string[] = [];
+    const scope = (name: string) => ({
+      start: (id: string) => events.push(`${name} start ${id === session.id ? 'self' : id}`),
+      end: () => events.push(`${name} end`),
+    });
+    const first = r.service.submit(session.id, 'first', [], { turn: scope('a') });
+    await r.service.submit(session.id, 'second', [], { turn: scope('b') });
+    assert.deepEqual(events, ['a start self'], 'b waits in the queue');
+    await first;
+    await waitFor(() => events.length === 4, 10_000, 'queued turn ran');
+    assert.deepEqual(events, ['a start self', 'a end', 'b start self', 'b end']);
   });
 
   test('updates right after session/new are kept while the session is set up (#56)', async () => {
@@ -361,6 +592,142 @@ suite('SessionService against the mock agent', function () {
     assert.equal(users.length, 1, 'nothing sent after the cancel');
   });
 
+  for (const preferV2 of [false, true])
+    for (const scenario of ['stop-mid-turn', 'stop-mid-turn-hangs'])
+      test(`#303 ${preferV2 ? 'v2' : 'v1'} ${scenario}: archiving mid-turn ends the turn as cancelled, no error`, async () => {
+        r = rig(dir, scenario, preferV2);
+        const session = await r.service.startSession('mock', dir);
+        const turn = r.service.submit(session.id, 'go');
+        await waitFor(
+          () => r!.store.get(session.id)?.toolCalls.get('call-build')?.status === 'in_progress',
+          5000,
+          'tool call running',
+        );
+        await r.service.submit(session.id, 'later');
+        await r.service.setArchived(session.id, true);
+        // The prompt the archive cut off resolves: no error reaches the chat (or the queue's log).
+        await turn;
+        r.store.flush();
+        const node = r.store.getSession(session.id)!;
+        assert.equal(node.record.archived, true);
+        assert.equal(node.connected, false);
+        assert.equal(node.promptInFlight, false);
+        assert.notEqual(node.state, 'running');
+        assert.equal(node.toolCalls.get('call-build')?.status, 'cancelled');
+        const ends = node.transcript.filter((t) => t.kind === 'turnEnd');
+        assert.deepEqual(
+          ends.map((t) => t.stopReason),
+          ['cancelled'],
+          'one turn end, cancelled',
+        );
+        assert.equal(node.transcript.at(-1)?.kind, 'turnEnd');
+        assert.equal(r.store.takeRestoredDraft(session.id)?.text, 'later', 'queue not sent');
+        assert.equal(node.issue, undefined, 'not reported as a crash');
+        const end = ends[0];
+        assert.deepEqual(
+          end?.kind === 'turnEnd' ? end.summary?.commands.map((c) => c.outcome) : undefined,
+          ['cancelled'],
+          'the walkthrough shows the command cancelled (review)',
+        );
+      });
+
+  const users = (rig: Rig, id: string) =>
+    rig.store
+      .get(id)!
+      .transcript.filter((t) => t.kind === 'message' && t.role === 'user')
+      .map((t) => (t.kind === 'message' ? t.text : ''));
+
+  test('#303 review: a prompt sent while the session closes is not sent to the closing agent', async () => {
+    r = rig(dir, 'stop-mid-turn');
+    const session = await r.service.startSession('mock', dir);
+    const turn = r.service.submit(session.id, 'go');
+    await waitFor(
+      () => r!.store.get(session.id)?.toolCalls.get('call-build')?.status === 'in_progress',
+      5000,
+      'tool call running',
+    );
+    const archived = r.service.setArchived(session.id, true);
+    // During the cancel wait: queued, and back in the composer once the session closed.
+    await r.service.submit(session.id, 'during the wait');
+    await r.service.steer(session.id, 'steered meanwhile');
+    await archived;
+    await turn;
+    assert.deepEqual(users(r, session.id), ['go']);
+    assert.equal(
+      r.store.takeRestoredDraft(session.id)?.text,
+      'during the wait\n\nsteered meanwhile',
+      'both back in the composer',
+    );
+  });
+
+  test('#303 review: archiving during startup commands sends no further command; the initial prompt is kept', async () => {
+    r = rig(dir, 'stop-mid-turn', false, undefined, {
+      startOptions: () => ({
+        configOptions: [],
+        startupCommands: [
+          { text: 'first', rerunOnReconnect: false },
+          { text: 'second', rerunOnReconnect: false },
+        ],
+      }),
+    });
+    const session = await r.service.startSession('mock', dir);
+    const startup = r.service.runStartup(session.id, { initialPrompt: 'hello' });
+    await waitFor(
+      () => r!.store.get(session.id)?.toolCalls.get('call-build')?.status === 'in_progress',
+      5000,
+      'first command running',
+    );
+    await r.service.setArchived(session.id, true);
+    await startup;
+    assert.deepEqual(users(r, session.id), ['first']);
+    assert.equal(r.store.takeRestoredDraft(session.id)?.text, 'hello');
+  });
+
+  test('#303 review: Close on a session that crashed mid-turn keeps the crash state', async () => {
+    r = rig(dir, 'crash-mid-turn');
+    r.inner.permissionAnswer = 'wait';
+    const session = await r.service.startSession('mock', dir);
+    await assert.rejects(r.service.prompt(session.id, 'build'));
+    await waitFor(() => r!.store.getSession(session.id)?.connected === false, 5000, 'crashed');
+    await r.service.close(session.id);
+    const node = r.store.getSession(session.id)!;
+    assert.equal(node.toolCalls.get('call-run')?.status, 'in_progress');
+    assert.equal(
+      node.transcript.some((t) => t.kind === 'turnEnd'),
+      false,
+      'no turn end invented',
+    );
+  });
+
+  test('#303 review: a cancel that never gets written does not hold the close', async () => {
+    r = rig(dir, 'stop-mid-turn');
+    const session = await r.service.startSession('mock', dir);
+    const turn = r.service.submit(session.id, 'go');
+    await waitFor(
+      () => r!.store.get(session.id)?.toolCalls.get('call-build')?.status === 'in_progress',
+      5000,
+      'tool call running',
+    );
+    r.connections[0]!.cancel = () => new Promise<void>(() => undefined);
+    const started = Date.now();
+    await r.service.setArchived(session.id, true);
+    await turn;
+    assert.ok(Date.now() - started < 4000, `closed in ${Date.now() - started} ms`);
+    assert.equal(r.store.getSession(session.id)?.connected, false);
+  });
+
+  test('#303 review: a refused Delete leaves the session working, errors reported', async () => {
+    r = rig(dir, 'basic-v1');
+    const session = await r.service.startSession('mock', dir);
+    const connection = r.connections[0]!;
+    connection.deleteSession = () => Promise.reject(new Error('session is busy'));
+    await assert.rejects(r.service.delete(session.id), /session is busy/);
+    assert.equal(r.store.getSession(session.id)?.connected, true);
+    await r.service.prompt(session.id, 'still works');
+    connection.prompt = () => Promise.reject(new Error('rate limited'));
+    await assert.rejects(r.service.prompt(session.id, 'fails'), /rate limited/);
+  });
+
   for (const preferV2 of [false, true]) {
     const v = preferV2 ? 'v2' : 'v1';
     test(`${v}: account quota is fetched after setup and replaced by quota/status_update (#51)`, async () => {
@@ -374,13 +741,24 @@ suite('SessionService against the mock agent', function () {
         first?.pools.map((p) => [p.poolId, p.state, p.meters.map((m) => m.meterId)]),
         [
           ['plan', 'available', ['5h', 'weekly']],
-          ['extra', '_paused', ['spend']],
+          ['extra', 'available', ['spend']],
+          ['org', 'unavailable', ['org-5h']],
+          ['paused', '_paused', []],
         ],
         'unknown state kept as sent',
       );
       assert.equal(first.pools[1]?.meters[0]?.status, '_soft', 'unknown status kept as sent');
 
+      // #183: the end of each turn asks for a fresh snapshot.
+      let asked = 0;
+      const connection = r.connections[0];
+      const quotaStatus = connection.quotaStatus.bind(connection);
+      connection.quotaStatus = () => {
+        asked++;
+        return quotaStatus();
+      };
       await r.service.prompt(session.id, 'spend it all');
+      await waitFor(() => asked === 1, 5000, 'quota/status after the turn');
       await waitFor(
         () => r?.store.getSession(session.id)?.quota?.pools[0]?.state === 'exhausted',
         5000,
@@ -491,6 +869,39 @@ suite('SessionService against the mock agent', function () {
     });
   }
 
+  for (const v2 of [false, true]) {
+    test(`generated prompts v${v2 ? 2 : 1}: sent and queued prompts keep their name (#231)`, async () => {
+      r = rig(dir, 'steer', v2);
+      const session = await r.service.startSession('mock', dir);
+      const titled = () => {
+        r!.store.flush();
+        return (r!.store.get(session.id)?.transcript ?? []).flatMap((t) =>
+          t.kind === 'message' && t.role === 'user' ? [`${t.text}:${t.title ?? '-'}`] : [],
+        );
+      };
+      const turn = r.service.submit(session.id, 'update the tests', [], { title: 'Review' });
+      await waitFor(
+        () => titled().includes('update the tests:Review'),
+        5000,
+        'the sent prompt is named',
+      );
+      await r.service.submit(session.id, 'queued for later', [], { title: 'Fix review finding' });
+      await r.service.steer(session.id, 'only update v2', [], { title: 'Steered prompt' });
+      await turn;
+      await waitFor(
+        () => titled().some((m) => m.startsWith('queued for later')),
+        10_000,
+        'the queue drained',
+      );
+      assert.deepEqual(titled(), [
+        'update the tests:Review',
+        'only update v2:Steered prompt',
+        'queued for later:Fix review finding',
+      ]);
+      await r.service.cancel(session.id).catch(() => undefined);
+    });
+  }
+
   test('steering: an idle agent answers promptRequired and the input is sent as a prompt (#84)', async () => {
     r = rig(dir, 'steer');
     const session = await r.service.startSession('mock', dir);
@@ -551,6 +962,42 @@ suite('SessionService against the mock agent', function () {
     await waitFor(() => messages(r!.store, s.id).includes('user:too late'), 5000, 'sent');
     assert.equal(skipped(s.id), 1);
     await r.service.cancel(s.id).catch(() => undefined);
+  });
+
+  test('an image-only prompt or steer the agent cannot take sends nothing, with a notice (#145)', async () => {
+    const image = {
+      uri: '',
+      name: 'image.png',
+      image: { data: 'iVBORw0KGgo=', mimeType: 'image/png' },
+    };
+    const notices = (id: string) => {
+      r!.store.flush();
+      return r!.store
+        .getSession(id)!
+        .transcript.filter((t) => t.kind === 'notice' && t.title === 'An image was not sent')
+        .length;
+    };
+    r = rig(dir, 'steer');
+    const session = await r.service.startSession('mock', dir);
+    assert.deepEqual(await r.service.prompt(session.id, '  ', [image]), {
+      stopReason: 'cancelled',
+    });
+    assert.equal(r.store.getSession(session.id)!.promptInFlight, false, 'no turn started');
+    assert.deepEqual(messages(r.store, session.id), [], 'nothing sent');
+    assert.equal(notices(session.id), 1);
+    assert.equal(
+      r.store.takeRestoredDraft(session.id),
+      undefined,
+      'no draft: its images cannot come back',
+    );
+
+    // Steering: the same, without a steer request.
+    r.store.setPromptInFlight(session.id, true);
+    await r.service.steer(session.id, '', [image]);
+    assert.deepEqual(messages(r.store, session.id), [], 'nothing steered');
+    assert.equal(notices(session.id), 2);
+    assert.equal(r.store.takeRestoredDraft(session.id), undefined);
+    r.store.setPromptInFlight(session.id, false);
   });
 
   test('steering: a rejected steer is queued with a notice; agents without steering queue (#84)', async () => {
@@ -636,4 +1083,27 @@ suite('SessionService against the mock agent', function () {
       await next;
     });
   }
+});
+
+suite('SessionService start guard (#160)', () => {
+  test('a disabled harness starts no new session and launches nothing', async () => {
+    const logger = new MemoryLogger();
+    const launched: string[] = [];
+    const service = new SessionService({
+      store: new SessionStore({ logger, debounceMs: 5, worktreeProbe: new FsWorktreeProbe() }),
+      logger,
+      records: new RecordPersistence({ get: () => undefined, update: () => Promise.resolve() }, 1),
+      startBlocked: (id) => (id === 'off' ? 'Off is disabled.' : undefined),
+      connections: {
+        connect: (harnessId) => {
+          launched.push(harnessId);
+          return Promise.reject(new Error('not launched in this test'));
+        },
+      },
+    });
+    await assert.rejects(service.startSession('off', os.tmpdir()), /^Error: Off is disabled\.$/);
+    assert.deepEqual(launched, []);
+    await assert.rejects(service.startSession('on', os.tmpdir()), /not launched in this test/);
+    assert.deepEqual(launched, ['on'], 'other harnesses still launch');
+  });
 });

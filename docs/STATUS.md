@@ -67,6 +67,458 @@ above are deliberate policy, not suppressions.
 
 ## Spec updates
 
+### 2026-12-26 — GitHub Pull Requests extension actions (overview §7; #154)
+
+Added to §7: Sunbeam's right-click entries on the GitHub Pull Requests extension's issue and pull request rows, how a
+pull request is checked out into a new worktree, and the session's base for it.
+
+### 2026-12-21 — Archiving or closing a working session ends its turn as cancelled (overview §6.1; #303)
+
+Added to §6.1: Archive and Close on a working session send `session/cancel`, wait up to 1 s for the turn to end, then
+`session/close`. The turn ends as cancelled (open tool calls too, subagents included) and the interrupted prompt is
+not an error.
+
+### 2026-12-19 — Thinking blocks like Claude.ai's (chat spec §2; #293)
+
+- User decisions on #293 (2026-12-19): while thinking, the collapsed line shows the latest sentence; once done,
+  `Thought for 12s` (`Thought` without timing); a yellow bulb in the theme's `editorLightBulb.foreground`, rotating
+  only while thinking.
+- Implementation choices: ACP sends only the thought text (no summaries), so the live line is the last *finished*
+  sentence (the one being written would change with every token); `src/chat/thinking.ts`. The duration runs from the
+  thought's first to its latest chunk (`startedAt` / `endedAt` on the transcript item, not set while history
+  replays). The rotation is phased to the page clock (negative `animation-delay`) because every chunk rebuilds the
+  item, which would otherwise restart it. "While thinking" means the latest item the chat draws: an unrecognized
+  update (`unknown` item) mid-thought does not end it (review).
+
+### 2026-12-19 — Prompt suggestions as grey text in the composer (overview §3.3, §6.3; chat spec §2; #291)
+
+- User decisions on #291 (2026-12-19): the chips above the composer are gone; the agent's suggestion shows as grey
+  text in the empty input with the caret at the start. Tab takes it (caret at the end, not sent), any other input
+  replaces it, Enter on the empty input sends nothing. Several: the first shows and a key cycles them. It comes back
+  when the input is emptied while still current. Long ones wrap and the input grows.
+- Implementation choices: the grey text is the textarea's own placeholder (native wrapping, caret and screen-reader
+  reading); `autosize` measures it as if typed, because a placeholder takes no height, in a hidden mirror element
+  (#293 review: writing it into the textarea reset its undo history). The cycle keys are Alt+] / Alt+[ (VS Code's
+  own inline-suggestion keys), matched by `KeyboardEvent.code` since Option changes the character on
+  macOS. The test state reports `promptSuggestion` (the grey text) instead of the chip list, and `inputCaret`.
+
+### 2026-12-17 — Session Info "Last turn" row (overview §6.2; #114)
+
+- User decisions on #114 (2026-12-17): the row is the last row under Environment, after Context. It summarizes the
+  latest finished turn and is hidden when that turn did no work.
+- Overview §6.2: the Last turn row; Environment also shows when it is the only row.
+
+### 2026-12-17 — MCP marketplaces: Discover, Install, Marketplaces (overview §6.7, settings; #159 PR C)
+
+- User decisions on #159 (2026-12-17): secrets become `${env:NAME}` templates on Install; packages are pinned to the
+  registry entry's version; installable are remotes, npm, PyPI and OCI; private registries (tokens) are #285.
+- Overview: Discover and Marketplaces in §6.7, the three marketplace settings.
+
+### 2026-12-17 — Manage MCP Servers, Session Info MCP Servers (overview §6.2, §6.7, §8 probe; AGENTS.md; #159 PR B)
+
+- User decisions on #159 (2026-12-17): no Enable/Disable (only the default-set toggle and Remove); a rename also
+  renames the server in presets' Custom lists; Session Info shows what the last setup sent; Save writes at once, only
+  Remove asks.
+- Overview: Session Info section 5 "MCP Servers" (§6.2), the new §6.7 Manage MCP Servers, the probe's MCP
+  capabilities (§8). AGENTS.md: Manage MCP Servers is an allowed webview.
+
+### 2026-12-17 — Duplicate chat and prompt editor tabs after reload (#281)
+
+- Cause: VS Code lazily calls `WebviewPanelSerializer.deserializeWebviewPanel` only when a restored webview tab first
+  becomes visible, and `TabInputWebview` exposes only `viewType` (not the serialized `sessionId`). Opening or
+  replacing a session whose tab was still un-deserialized in the background missed `panels` and created a second tab.
+- Fix (`src/chat/serializedTabs.ts`, `src/chat/vscodeSerializedTabs.ts`): `ChatPanelManager` and `PromptEditors`
+  persist `(viewColumn, tab order)` → `sessionId` in `workspaceState` (`sunbeam.openChatTabs`,
+  `sunbeam.openPromptTabs`). After a reload, `open()`, `reveal()`, `onDidReplaceSession` and `openEditor()` replace
+  the matching un-deserialized tab in its editor group and close the stale tab with `preserveFocus: true` (a group
+  whose tab count differs from the persisted snapshot is left unmapped rather than guessed). `dispose()` stops
+  persisting before closing panels so a window reload keeps the open tab layout.
+- Fallback: if `restore()` ever receives a duplicate panel for a session that already has a live tab, it disposes
+  the duplicate and reveals the existing live tab.
+- Review committee fixes (#281 review; Claude, Antigravity and Codex reviewers):
+  - **Unsent drafts:** chat composer drafts (`sunbeam.chatDrafts`) and prompt editor text/format
+    (`sunbeam.promptDrafts`) are mirrored from the webviews to `workspaceState` and restored when replacing an
+    un-deserialized tab (cleared on send/cancel/normal close; kept across window reload `dispose()`).
+  - **Stale order & unfocused groups:** `registerRestored` checks the group's visible selected tab (`panel.visible`)
+    before `pendingBySession`, clears all pending entries for the restored session, invalidates a contradicted column,
+    and refuses to guess among multiple unbound hidden tabs; `onPanelVisible` tracks visibility instead of focus.
+  - **Rebuilt groups & concurrent creation:** `syncTabs` reconciles wholesale `Tab` object rebuilds (same and shifted
+    columns) before pruning; `persist()` skips overwriting stored state while live panels are transiently unmatched;
+    `onDidChangeTabGroups` passes `opened = []`; `pickBestTab` does not fall back across columns; `registerCreated`
+    uses a resolved positive `ViewColumn` and binds concurrent creations in order.
+- Tests: unit `serializedTabs.test.ts`; integration `chat.test.ts` and `promptEditor.test.ts` (#281).
+
+### 2026-12-17 — MCP server scopes, default set, Default/Custom selection (overview §5, §6.6, settings; #159)
+
+- Scope (user decisions on #159, 2026-12-16/17): three scopes (user, workspace, managed); managed servers in
+  `globalState`; any scope can be in or out of the default set (flag on the settings entry); presets and sessions use
+  Default or a Custom list of names; `.mcp.json` and per-harness servers stay outside the selection.
+- Overview: `startMcpServers` on `SessionRecord` (§5), the MCP servers section of the Manage Presets editor (§6.6),
+  the preset's `mcpServers` and the `default` field of `sunbeam.mcpServers` (settings), and a new "MCP server scopes
+  and selection" bullet.
+
+### 2026-12-17 — Unavailable quota pools hidden (overview §6.2a; #278)
+
+- §6.2a: a pool whose state is `unavailable` (or not in the schema) is no longer shown, in the view or the status
+  bar. A harness left with no pools by that stays listed with "No quota data."; exhausted pools still show.
+
+### 2026-12-16 — Audio file cards (chat spec §2; #188)
+
+- Scope (user decisions, on #188): an inline player (native `<audio controls>`, no autoplay, `preload="none"`) plus
+  Open and Save As; generic like #189 (ACP `audio` blocks, `resource_link`, embedded `resource` blobs, `send_file`),
+  recognized by `audio/*` MIME type or `.mp3`/`.wav`/`.ogg`/`.oga`/`.opus`/`.m4a`/`.aac`/`.flac`; the player only for
+  embedded audio and local files inside the session's folders within `sunbeam.chat.inlineContentLimit`.
+- Verified 2026-12-16 in VS Code 1.151 (`workbench.desktop.main.js`): `vscode.audioPreview` opens
+  `*.{mp3,wav,ogg,oga}` only, so `.opus`/`.m4a`/`.aac`/`.flac` cards also offer Open in Default App (the #189 action
+  and host checks, extended to these extensions).
+- Implementation choices: audio data reaches the webview through the image registry (`aud-<type>-<hash>` keys next to
+  `img-…`, the same `images` message and drop/sync), and local audio is read by the thumbnail reader with the audio
+  type, so the limit, LRU cache and root checks are shared. Only an allow-list of audio types becomes a `data:` URI;
+  a type with parameters (`audio/opus; rate=48000`) plays as its base type, and an unknown type plays by a known
+  extension. The chat CSP gains `media-src data:`. `withoutImageData` also drops `audio` block data from the
+  transcript cache. Text-only consumers (`textWithFileLinks`) read `[audio]`, as audio did before it became a card.
+- Known limit: a player whose item re-renders (a streaming message, a tool call update) is rebuilt, so playback
+  stops then; audio usually arrives as a finished block, so this was left as is.
+- Review committee fixes (#188 review, PR #277; Claude, Antigravity and Codex reviewers):
+  - **Secrets:** audio is never read from files that usually hold secrets: `fileCard` checks the path and name, and
+    `readThumbnail` resolves symlinks and refuses a secret target, reading the resolved path inside the resolved
+    roots (as #241's text previews).
+  - **Type lookups:** extension and MIME lookups use own keys only (`ownValue`), so `x.constructor` no longer
+    crashes the chat.
+  - **Open in Default App:** the path is resolved once and checked against the resolved session folders unless the
+    user already confirmed, so a symlink re-pointed after `fileAction`'s check asks first. A `false` from
+    `openExternal` is reported.
+  - **Classification:** an `audio/*` type rules out video by extension (`recording.mp4` typed `audio/mp4`), and an
+    image never also gets a player (an explicit audio or video type wins over an image name; an image name wins over
+    the path's audio extension).
+  - **Limits and caching:** embedded text named like audio is limited as text. Blob resources always carry a block
+    held by the resource, so keys stay stable and live also without a MIME type. The thumbnail and audio cache key
+    includes the size. The transcript cache drops blobs of image, audio and video resources (by type or extension),
+    keeping `bytes`.
+  - **User messages and names:** a replayed user audio message shows an `[audio]` chip. Unknown audio types are named
+    by their subtype (`audio/x-aiff` → `audio.aiff`, else `.bin`). Open on audio VS Code cannot play (`.m4a`, …)
+    says so instead of opening a binary text editor.
+  - Dropped: "`.m4a`/`.aac` cannot play inline": VS Code 1.151's `libffmpeg.dylib` includes the AAC decoder.
+  - Not unit-tested: the symlink race itself (not deterministic); the integration suite still covers the #189
+    symlink cases.
+- Tests: unit `fileCards.test.ts` (types, names, keys, limits, outside/missing/cached, `[audio]`) and
+  `images.test.ts` (data URIs, registry keys, cache stripping); integration `chatFiles.test.ts` (an ACP `audio`
+  block in `files-v1` plays inline, Save As writes its bytes, Open uses `vscode.audioPreview`; `send_file` with
+  `.mp3` and `.m4a` inside the folder plays inline, `.m4a` offers Open in Default App; an outside `.mp3` has no
+  player). `RenderedFileCard.audio` reports a player with data.
+
+### 2026-12-16 — Video file cards (chat spec §2; #189)
+
+- Scope (user decisions, on #189): generic, wherever file cards already work (`resource_link`, embedded `resource`
+  blobs, `send_file`), recognized by `video/*` MIME type or `.mp4`/`.webm`/`.mov`/`.m4v`; animated GIF/WebP stay
+  images. Card only (video icon and type), no player in the chat webview; Preview/Open use VS Code's built-in video
+  preview; Save As for files and embedded video; embedded video is opened from the temporary copy (#187/#145 folder).
+- Verified 2026-12-16 in VS Code 1.151 (`workbench.desktop.main.js`): `vscode.videoPreview` opens `*.mp4` and `*.webm`
+  only. So `.mov`/`.m4v` cards also offer **Open in Default App** (new `openDefault` file card action), which hands the
+  file to the system via `Prompter.openInDefaultApp` (`vscode.env.openExternal`). The host checks the resolved path's
+  extension itself (the webview is untrusted, and the system would run any other file it is handed).
+- Embedded video without a video extension gets the one of its MIME type (`resource` → `resource.webm`), so its
+  temporary copy plays; a local file named without one is recognized by its path.
+- Review committee fixes (#189 review, PR #275): Open in Default App resolves the path once, requires `.mov`/`.m4v`
+  on both the path and its target, and hands the system the resolved path (a symlink with a runnable name or one
+  re-pointed after the check is never opened); a refused click says why. It is not offered, and refused, in remote
+  windows (`vscode.env.remoteName`: the file is on the remote host). MIME parameters (`video/webm; codecs=vp9`) are
+  dropped before matching, and `video/m4v` is accepted. A local video only its MIME type tells (no extension) opens
+  with `vscode.openWith` in `vscode.videoPreview` (verified: it plays it). An `image/*` type rules out video also by
+  the file's path; embedded content is judged by the name it is written under (`safeFileName`).
+- Unverified: how Antigravity really sends recordings (#9 probe blocked by macOS app-data protection; the agent said
+  it would write an `.mp4` into `~/.gemini/antigravity-cli/brain/<sessionId>/`).
+- Tests: unit `fileCards.test.ts` (types, cards, embedded names, `openDefault` message); integration
+  `chatFiles.test.ts` (`send_file` with `.mp4`/`.mov`: actions, Open in `vscode.videoPreview`, Save As, Open in
+  Default App recorded by the test prompter; a MIME-only `recording` link in `files-v1`; forged `openDefault`
+  messages for symlinks via `testReceive`, using the card's item id, index and ref now in `RenderedFileCard`).
+
+### 2026-12-16 — Collapsible subagent messages (chat spec §2; #260)
+
+- Scope (user decision, on #260): only the existing session message cards between a session and **its own
+  subagents** become collapsible, collapsed by default, in both the parent's and the subagent's chat. Messages with
+  delegates or other sessions are unchanged. No new cards or content (a larger first attempt, PR #273, was closed).
+- The "↘ from / ↗ to \<title>" line (with its link) is the summary; open state is kept across re-renders like other
+  cards (`<itemId>/message`).
+- A message counts as a subagent's when the other session is a child the parent's own transcript announced (or a
+  walkthrough lists), not only a live subagent node: restored, archived and reconnected sessions have none (review).
+- Jumping to one from Search Sessions opens it, like a generated prompt (review).
+- Tests: unit `chat.test.ts` (the `subagent` flag); integration `chat.test.ts` (collapsed by default, toggle across
+  a re-render); mock `chat-v1` sends the parent's prompt to its subagent as a `session_message`.
+
+### 2026-12-16 — Browser tools: the VS Code settings that withhold them (overview §8; #268)
+
+- Verified 2026-12-16 in VS Code 1.151 (`workbench.desktop.main.js`): `browserView.chatAgentTools` registers the
+  integrated browser's agent tools only when `BrowserViewWorkbenchService.isSharingAvailable` is true: chat enabled
+  (off when `chat.disableAIFeatures` is on), `chat.agent.enabled` on, `workbench.browser.enableChatTools` on (default;
+  `BrowserChatTools` policy), and not an agent-sessions window (unless an agent-host session). Otherwise at most a
+  reduced "open page" tool is registered, so Sunbeam's browser group stays off.
+- §8: `mcp.browser` names these settings. The "Browser tools off" log and the Share Browser Page hint name the ones
+  that are set so as to withhold the tools (read with `vscode.workspace.getConfiguration`; `browserToolBlockers`), and
+  otherwise list the version and all three settings. The agent-sessions window condition is not detected.
+- Tests: unit `browserMcp.test.ts` (`browserToolBlockers`).
+
+### 2026-12-16 — Browser prompt: allow all sites (overview §8; #269)
+
+- The navigation prompt adds **Allow All Sites for This Session** and **Always Allow All Sites** (user decision).
+  "Always" writes `*` to `sunbeam.browser.allowedHosts`; `*` there also matches every host in `hostInList`.
+- An all-sites grant covers everything the prompt gates: http/https, `file:` URLs (still only inside the session's
+  roots) and back/forward (user decision). `run_playwright_code` grants are unchanged.
+- Tests: unit `browserMcp.test.ts` (`*` matching, session and always grants across sessions, files and history).
+
+### 2026-12-16 — Browser tools via VS Code's integrated browser (overview §4, §8; chat spec §2; #71)
+
+- Verified 2026-12-16 on VS Code 1.151.0: VS Code's agent browser tools are listed in `vscode.lm.tools` and an
+  extension can call them with `vscode.lm.invokeTool` (no proposed API, no Copilot). The IDs are snake_case
+  (`open_browser_page`, `read_page`, `screenshot_page`, `navigate_page`, `click_element`, `type_in_page`,
+  `hover_element`, `drag_element`, `handle_dialog`, `run_playwright_code`, `list_browser_pages`); the camelCase names
+  in VS Code's docs are reference names. They are internal: no confirmation for extension calls, and they may change.
+- §8: new settings `sunbeam.mcp.browser` (default on), `sunbeam.browser.allowedHosts` and
+  `sunbeam.browser.allowJavaScript` (application scope; read from user settings only). Security rules for the browser
+  tools added. §4: the `mcp/` line lists the tool groups. Chat spec §2: `@browser` in the `@` QuickPick.
+
+### 2026-12-15 — Speed in the header and row; prompt suggestions (overview §3.1, §3.3, §6.1, §6.3; chat spec §2; #88)
+
+- Verified 2026-12-15: `@agentclientprotocol/codex-acp` 2.16.0 exposes speed as `fast-mode` (select `off` / `fast` /
+  `ultrafast`) and its sandbox and approval levels as the `mode` option (already the Mode button);
+  `@agentclientprotocol/claude-agent-acp` 0.118.0 exposes `fast` (boolean, or select `off` / `on`). ACP:
+  `prompt_suggestions_update` and the `session.promptSuggestions` client capability are a draft (SDK 2.13.2 unstable
+  types).
+- §6.3 and chat spec: the header has a Speed button; a boolean flips with one click (handled in `ChatPanels`, not
+  `sunbeam.changeSetting`, which keeps the On/Off QuickPick for the panels). §6.1: the row description adds the speed
+  value's label when faster than the default (`speedTag` in `model/config.ts`).
+- §3.1/§3.3, §6.3: prompt suggestions as chips above the composer, filling the input on click; new setting
+  `sunbeam.chat.promptSuggestions` (default on).
+- Implementation choices: the capability is sent in `initialize`, so turning the setting on takes effect for agents
+  started afterwards (off hides the chips at once). The v1 driver uses the stable SDK, which does not know the
+  variant: it comes through the unknown-update path (an info log line per update), which already passes it to the
+  adapter. Suggestions are composer text: `resource_link` blocks become Markdown file links, as sent prompts are
+  written. Blank and duplicate suggestions are dropped. The webview hides the chips right after Send, until the host
+  sends a different list.
+- Deviation from the draft: the draft keeps the latest list until the agent sends another. Sunbeam drops it when a
+  turn starts (also one the agent starts) and on reconnect: the list answers the turn before, and an agent that sends
+  no new list (or `[]` only on the next prompt) would otherwise leave stale chips. A prompt that fails at once loses
+  them.
+- Review fixes: the one-click toggle applies only to the header's boolean Speed option (any other id goes through
+  `sunbeam.changeSetting`); a select speed of `on` shows as `Fast`; a locked composer (#180 reset) hides the chips
+  and ignores clicks on them.
+- Out of scope, moved to #253: session goals (`/goal`) and Codex's suggestions. Both are sent only to JetBrains AIR
+  clients (`clientCapabilities._meta.jetbrains.air`), and Sunbeam does not claim to be one.
+
+### 2026-12-15 — Review button runs Review branch; Review Branch Committee (overview §6.3, §6.6; chat spec §4, §4a; #248)
+
+- Chat spec §4: the composer's Review button sends Review branch at once; the kind QuickPick stays on the palette's
+  Review Changes…. New Review Branch Committee button, command, Session Info entry and `//` prompt; §4a: the required
+  built-in `review-branch-committee`, the `{{reviewPresets}}` variable and the `organization` badged icon.
+- Overview §6.3: `delegate` `wait: false`, `get_delegate_result` `delegateIds`, and the turn-scoped cap allowance
+  (a committee turn may start one delegate per review preset beyond `delegation.maxRunning`).
+- Implementation choices: the allowance (`CapAllowances`) is opened by `SessionService.prompt` for the prompt that
+  carries it (also when it waits in the queue) and closed when the turn ends; each harness/preset pair is usable once
+  per turn and given back when its launch fails; a scope opens once, so a resent prompt gets none. Review fixes: the
+  allowance goes with any sent (not steered) prompt whose text contains the current `{{reviewPresets}}` list (so `//`
+  Tab-then-send and the slash-command fallback get it too); Run With… refuses `{{reviewPresets}}` prompts; multi-id
+  results cut replies to a shared 60,000-character budget (`replyTruncated`); the reviewers are cached until the
+  review presets or harnesses change; the button is off by `aria-disabled` so its right-click menu works; unavailable
+  `//` rows are dimmed and only show the reason. Sessions record (in memory) whether the built-in MCP
+  server was attached (`capabilities.sunbeamMcp`) so the button can say when the agent cannot delegate. Delegates work
+  in the caller's folder (`worktree: false`). Per-harness overrides of the committee prompt are possible like any
+  prompt; the delegates' review text is the one in the committee body, not the Review branch prompt. Second review
+  round: the 60,000-character budget always holds (no per-reply minimum); a settled launch id is kept until a tool
+  has resolved it (up to 500 waiting, then the newest 20 resolved), so a large committee can still collect its early
+  reviewers; review commands with a customized prompt that uses `{{reviewPresets}}`, and prompt-editor sends without
+  an open chat, get the allowance like chat sends; dismissing a committee notice no longer opens Manage Presets.
+
+### 2026-12-15 — Manage Presets master-detail layout (overview §6.6; #240)
+
+- §6.6 rewritten for the list + editor layout: designations strip at the top, list grouped by harness in New Session
+  order (the #237 model groups are dropped, so drag and drop can show the order), editor with Start Session, Use this
+  preset, sticky Save/Revert, Save / Discard / Cancel before switching, narrow layout. The default preset is described
+  as what New Session is filled in with (and, in future, what Sunbeam starts sessions with), not what sessions start
+  with.
+
+### 2026-12-15 — HTML `send_file` previews (chat spec §2; #243)
+
+- Chat spec §2 file cards: HTML files sent with `send_file` show a sanitized static preview (new "HTML previews"
+  bullet); the "HTML keeps only the card" note is gone. SVG still keeps only the card.
+
+### 2026-12-15 — `send_file` previews inline (chat spec §2; #241)
+
+- Chat spec §2 file cards: `send_file` cards show images large, Markdown rendered and text/code highlighted inline,
+  capped at 400 px / 20 lines with "Show more"; other file cards are unchanged. HTML and PDF are follow-ups #243, #242.
+
+### 2026-12-15 — Manage Presets (overview §6.6, §8 Settings; chat spec §4a; spec 07 §1; AGENTS.md; #237)
+
+- Overview: new §6.6 Manage Presets (an allowed webview, user decision #237, recorded in AGENTS.md); §8 Settings:
+  `defaultPreset`, `harnessDefaultPresets`, `reviewPresets` (application scope).
+- Spec 07 §1: fields 1 and 2 start from the default preset and the harness default presets; Save as Start Option's
+  confirmation offers Manage Presets. Chat spec §4a Run With…: review presets first; a single one runs without asking.
+
+### 2026-12-15 — Delegates archive with their caller (overview §5, §6.1; #236)
+
+- §6.1: delegate rows offer Archive / Unarchive and Delete (same rules as other sessions). Archiving a caller archives
+  its delegates; unarchiving it restores the ones archived with it. After a window restores, delegates of archived
+  callers are archived and ones whose caller is missing are forgotten.
+- §5: `delegate.archivedWithCaller` on the record.
+- Review: an orphaned delegate that owns a worktree Sunbeam created is archived, not forgotten; archiving a delegate
+  whose turn runs asks first and ends the turn.
+
+### 2026-12-14 — File cards: outside-file confirmation per item and path (chat spec §3; #210)
+
+- Chat spec §3 file cards: the "Open it anyway?" yes is remembered per `<itemId>/<path>` instead of per card position,
+  so a `tool_call_update` or v2 message update that swaps a card's file asks again. Each card carries `ref`
+  (`fileSourceRef`: the kind plus the path, the URI, or a content hash and the name of embedded content), and
+  `fileAction` sends it back; `fileCardSource` returns `'changed'` when the card now resolves to something else or
+  its item no longer has that card, and the panel refuses the action (logged, status bar "The file changed; click it
+  again"). Embedded content hashes are cached per ACP block (images, image blobs); text resources are hashed on each
+  render.
+
+### 2026-12-14 — Shown tool calls fold into lines again (chat spec §2; #233)
+
+- Chat spec §2: with tool calls shown, each run is one line (the #81 / #118 lines, restored) that expands to the
+  run's collapsed cards; failed tool calls now fold into the line too (counted, no card of their own). Hidden is
+  unchanged from #231 (no trace). The group logic lives in `toolVisibility.ts`.
+
+### 2026-12-14 — Generated prompts collapsed; tool calls toggle hides them entirely (chat spec §2; #231)
+
+- Chat spec §2 user messages: prompts sent by the slash-command fallback, Sunbeam: Review and Fix (one or several
+  review findings) show collapsed under their name; a click toggles the text. Other sends (typed, a library prompt
+  picked in the composer) are unchanged. The name (`title`) lives on the transcript item and queued prompt; v1 sets
+  it on the local message, v2 on the next new user message the agent reports (by ID for a steer). Replayed history
+  has no name and shows expanded (accepted). Review follow-ups: a v2 steer is named by the message ID its response
+  reports (before or after the message arrives); a v2 prompt's pending name goes only to a user message that is
+  the text sent (a whole message: equal; a first chunk: a start of it, provisionally until the message diverges or
+  the turn's end confirms the ID, which moves the name to the right message). Queued names survive a `/clear`
+  replacement (#178 hand-off). Queued prompts restored to the composer lose
+  their name (documented, not kept: the draft merges them).
+- Chat spec §2 hidden tool calls: the group lines of #81 / #118 and their counts are gone (restored as the shown
+  state in #233). Hidden tool calls leave no trace, failed ones included; only pending permission requests stay. A
+  walkthrough's command reveals just its card until the setting changes. `toolGroups.ts` became `toolVisibility.ts`.
+
+### 2026-12-14 — File cards: no automatic checks outside the session's folders (chat spec §3; #209)
+
+- Chat spec §3 file cards: network locations (`file://host/…`, UNC and `//` paths) are Copy-only link cards; files
+  outside the roots are not stat-ed until the user acts on the card; opening asks before any file-system access.
+
+### 2026-12-14 — "Too large to show" only for inline content (chat spec §3; #211)
+
+- Chat spec §3 Inline limit: only cards that would show content inline are flagged (an image inside the session's
+  folders, embedded image data, embedded text); other files are not, whatever their size.
+
+### 2026-12-14 — Slash commands and the Prompt Library (chat spec §4a; #223)
+
+- Chat spec §4a: built-in ids follow the slash command names; new optional built-ins for commands not every
+  harness runs; the `{{parameters}}` variable; the slash-command fallback and its setting.
+
+### 2026-12-14 — Temporary sessions review follow-ups (overview §6.1; chat spec §4a; #139)
+
+- Overview §6.1 Temporary group: a running row shows `running` instead of a duration; palette Rename and Archive
+  refuse temporary sessions, Close cancels a running one and Delete is the row's own Delete; the keep cap also
+  applies at startup and 2 s after the setting last changed.
+- Chat spec §4a Transform: the result runs from the first line that is just `<result>` to the last line that is just
+  `</result>` (else the first `<result>` to the last `</result>`); the prompt editor locks when Improve is clicked,
+  before its QuickPicks.
+
+### 2026-12-14 — Save as Start Option; Remote Control checkbox (spec 07 §1, overview §5, §9; #222)
+
+- Spec 07 §1: field 2b (Remote Control checkbox) and the **Save as Start Option…** button; §1a prefills the
+  checkbox. Overview: `startRemoteControl` on the record, `remoteControlCommand` in `sunbeam.harnesses`.
+- The built-in Claude Agent "Remote Control" preset is gone; the checkbox replaces it.
+
+### 2026-12-14 — Harness probe checked with real agents (overview §8; #213)
+
+- Overview §8 Harness probe: every model is switched to from the default session (drifted options are set back
+  first); files an agent keeps for the probe session (Antigravity `agy`) are deleted by the probe's session id once
+  the agent has exited.
+
+### 2026-12-14 — No Other Settings row in Session Info (overview §6.1; spec 04; #218)
+
+- §6.1 Settings rows: the collapsible Other Settings row is gone. Its options (Model Config, Speed, `other`) and the
+  Agent Instructions row are Settings rows of their own after Model and Mode, with the `gear` codicon. `fieldRows`
+  still builds the `other` row (the session row tooltip lists the options from it); Session Info expands it in place.
+- Spec 04 §1a also corrected: Context is under Environment (#216).
+
+### 2026-12-14 — Flat session children; Context under Environment (overview §6.1, §6.2; #215, #216)
+
+- §6.1: the Subagents and Delegates category nodes are gone (#215); subagent rows, then delegate rows, are direct
+  children of the session (or subagent) row. The `delegatesNodeDescription` helper was removed with the node.
+- §6.1/§6.2: the `Context` row moved from Settings to the end of Environment (#216); Environment now also shows
+  when there is only a Context row. Rows under Other Settings show the `gear` codicon so they read as nested.
+
+### 2026-12-14 — Harness probe; settings in New Session (overview §4, §5, §6.5, §8; phase 7 spec §1; #212)
+
+- Overview §8: new **Harness probe** paragraph (when it runs, what it sends, closing, caching, failures). §4: the
+  short-lived connection is also used for probes. §5: `SessionRecord.startConfigOptions`. §6.5: Manage Harnesses
+  shows the probed agent name and version. §8 Persistence: a never-prompted session starts fresh with its settings.
+- Phase 7 spec §1: New Session field 2a, Settings (Model, Effort, Mode, then speed / model config / other).
+
+### 2026-12-14 — File cards for files agents return (chat spec §2, §3; overview §8 settings; #187)
+
+- Chat spec §2: `image`, `resource_link` and `resource` blocks in tool calls and agent/thought messages are file
+  cards with actions (Preview, Open, Open to the Side, Save As, Reveal in Explorer / File Manager, Copy Path), placed
+  where the block came in the message. New setting `sunbeam.chat.inlineContentLimit`. New `send_file` tool.
+- Chat spec §3: the `fileAction` webview message.
+- Overview: `mcp.uiControl` now also covers `send_file`.
+
+### 2026-12-14 — Session settings move to Session Info (overview §6.1, §6.2; specs 03, 04; #203)
+
+- §6.1: the Sessions panel's Config node is gone; session and subagent rows expand to Subagents and Delegates only.
+  The field rows are now the Session Info **Settings** rows (Model, Mode, Context, Other Settings).
+- §6.2: the Branch section is now **Environment** (branch row, Working Directory, one row per additional directory; a
+  missing folder is flagged on its row instead of a warning row above the sections), followed by **Settings**.
+  Settings are read-only for subagents, delegate and temporary sessions.
+
+### 2026-12-12 — Crossed-out tab icon for archived sessions (overview §6.3; #200)
+
+- §6.3: an archived session's chat tab (and any open subagent tabs of it) shows a dimmed, diagonally crossed-out
+  variant of its harness icon; the tab title and prompt editor tab are unchanged.
+
+### 2026-12-12 — Answered permissions behave like tool calls (chat spec §2, §5; #162)
+
+- §2: answered permission cards have the tool-call card style; hidden tool calls fold answered permission requests
+  into the run, count them ("5 tool calls, 2 permissions, 1 failure", zero parts left out) and keep pending ones.
+- §5: answered permission cards are compact one-line cards that expand to their details.
+
+### 2026-12-12 — Green Quota bars (overview §6.2a; #191)
+
+- §6.2a: a normal meter's bar is green (`charts.green`), on a neutral track for every state.
+
+### 2026-12-12 — Compact Quota meters (overview §6.2a; #186)
+
+- §6.2a: each meter takes two lines around its bar: pool name and percent left above, meter label and reset below.
+  The pool heading row is gone; the pool name repeats on every meter of the pool, in normal text.
+- §6.2a: meters without a percent (a credit balance, an amount used without a limit) are no longer shown, in the
+  view or the status bar; neither is a pool they leave empty.
+
+### 2026-12-12 — Quota view and status bar (overview D4, §6.1, new §6.2a; AGENTS.md; #183)
+
+- New §6.2a: a Quota webview view below Session Info and one status bar item per meter; D4 and the AGENTS.md webview
+  list name it as an exception. The Account Limits row (§6.1, #51) is removed.
+
+### 2026-12-11 — Reset session button (chat spec §2, overview §6.3; #180)
+
+- A composer button right of Dictate replaces the session for any agent, with the `/clear` logic of #178.
+
+### 2026-12-11 — `/clear` for agents that refuse it (overview §6.3; #178)
+
+- A `/clear`, `/reset` or `/new` that the agent refuses (Claude Agent ACP 0.117+) is not sent: a new session takes
+  the old one's place, and the text after the command is its first prompt.
+
+### 2026-12-11 — Registry harnesses and Manage Harnesses (overview D3, §6.5, §8 Settings; AGENTS.md; #160)
+
+- `sunbeam.harnesses` entries take `registryId` (launch any ACP Registry agent) and `enabled: false`. New §6.5:
+  the Manage Harnesses tab, a new allowed webview (user decision, recorded in AGENTS.md). D3 is unchanged: the
+  built-ins stay Claude Agent, Codex and Antigravity; the registry browser pins four agents as Popular.
+
+### 2026-12-11 — Finding fix buttons, selection, Fix All / Fix Selected (overview §6.3; chat spec §4, §4a; #164)
+
+- "Ask agent to fix" under each finding card became a `lightbulb-sparkle` icon button at the end of the title row.
+  From two fixable findings each card gets a checkbox and a Fix All / Fix Selected (N) button follows the cards.
+
+### 2026-12-11 — Delegate sessions (overview §5, §6.1, §6.3; #29)
+
+- New record field `delegate` (`callerId`, last `turn`). Delegates show in a Delegates node under their caller with
+  their own menus, have a read-only chat with a caller banner, and are never reconnected by a window load.
+
 ### 2026-12-11 — Sunbeam MCP server: configuration tools (overview §8 Settings and Security; #158)
 
 - `sunbeam.mcpServers` scopes are layered by whole entry (§8 Settings): a workspace entry replaces the user entry
@@ -420,6 +872,2216 @@ above are deliberate policy, not suppressions.
   The theme colors `charts.blue`, `charts.yellow`, `charts.green`, `descriptionForeground`, `errorForeground` and
   `disabledForeground` are all registered in 1.106.
 - Follow-up: the "seen" timestamp was missing from the §5 data model → resolved in phase 2 (#16).
+
+## #124 — Chat: a card arriving with the re-show of its kind keeps its default open state ✅
+
+Branch: `fix/124-card-default-open`. Follow-up from the #122 review (PR #123). When walkthroughs or plans were
+turned back on, `applyCardVisibility` collapsed every card of that kind, including one first rendered in the same
+update as the setting flip; #122 decided that cards arriving later keep their own rule.
+
+- **Fix (`src/chat/webview/main.ts`):** `upsertItems` returns the ids it renders for the first time, and an `update`
+  passes them to `applyCardVisibility`, which collapses only the other cards. The choice moved into the pure
+  `cardsToCollapse` (`src/chat/webview/cardVisibility.ts`), unit tested in `test/unit/cardVisibility.test.ts`.
+- **Snapshot (implementation choice):** a snapshot re-renders the whole history, so it passes no fresh ids and every
+  card of a kind turned back on collapses, as before. Setting changes reach the chat as updates, not snapshots.
+- **Gate (2026-12-26):** `npm run check:full` passed: 997 unit tests, 278 integration tests, the packaging gate and
+  the VSIX smoke test.
+- **Review (committee: Claude, Antigravity, Codex):** one P3, fixed. `applyCardVisibility` built a list of every
+  card on each update, also while a turn streams; it now returns early when no kind was turned back on, and passes
+  `rows.values()` instead of a copy of `elements`. Claude noted that no test checks that `main.ts` passes the fresh
+  ids (only `cardsToCollapse` is unit tested); left as is, since the timing is hard to reproduce in an integration
+  test.
+- **Gate after the review (2026-12-26):** `npm run check:full` passed again: 997 unit tests, 278 integration tests,
+  the packaging gate and the VSIX smoke test.
+
+## #154 — GitHub Pull Requests extension: Sunbeam actions on issues and pull requests ✅
+
+Branch: `feat/154-github-pr-actions`. Decisions by the user on 2026-12-26, recorded on #154: all four actions ship;
+right-click menu only (the rows already carry the extension's own inline buttons); Start Session for Issue opens the
+prefilled form on a worktree; pull requests are checked out into a new worktree (their own branch when a local
+remote has it, else `pull/<N>/head`); Review PR opens the prefilled form too.
+
+- **Verified (2026-12-26, `GitHub.vscode-pull-request-github` 0.188.0, installed):** issue rows are
+  `view == issues:github && viewItem =~ /^(link)?(current|continue)?issue/` (query and group folders use `query`);
+  pull request rows are `view == pr:github && viewItem =~ /pullrequest/` (local or not, active or not; folders use
+  `query` / `copilot-query`). The row element is an `IssueModel` (`number`, `title`, `body`, `html_url`,
+  `remote.owner` / `remote.repositoryName`, raw `item`) or a `PRNode` whose `pullRequestModel` adds `base` / `head`
+  `GitHubRef`s (`ref`, `owner`, `name`, `repositoryCloneUrl`). For GraphQL results the extension fills `name` (and the
+  raw `item.head.repo.name`) with the **branch** name, not the repository's (its `GitHubRef(ref, label, sha, cloneUrl,
+  owner, name = ref)`), so Sunbeam reads the repository from `repositoryCloneUrl` / `repo.cloneUrl` first (review).
+  `isRemoteHeadDeleted` (model or item) marks a deleted head branch. Neither extension sets `extensionKind`, so both
+  run in the same extension host and VS Code hands Sunbeam's command the element itself. `prStatus:github` (the
+  checked-out pull request's description, commits and files) is left out.
+- **Commands (`src/links/githubActions.ts`, hidden from the Command Palette):** `sunbeam.github.startSessionForIssue`,
+  `sunbeam.github.addIssueToChat`, `sunbeam.github.reviewPullRequest`, `sunbeam.github.startSessionForPullRequest`.
+  Extraction is pure and duck-typed (`src/links/githubItems.ts`): every field is read defensively (a throwing getter
+  counts as missing); anything unreadable shows "Sunbeam could not read this row…" and nothing else happens.
+- **Clone lookup:** the first workspace folder, then session folder (connected sessions first, archived last), whose
+  repository has a remote (`git remote -v`, HTTPS or SSH) for the issue's or pull request's repository, always as its
+  main worktree (a linked one would nest new worktrees under it; review). Hosts are compared (lowercase, no port,
+  `ssh.github.com` = `github.com`): a remote on another server (GitLab, GitHub Enterprise) never matches; an SSH alias
+  without a dot (`git@github-work:o/n`) does, in an SSH or SCP URL only (an HTTPS `https://intranet/o/n` is another
+  server; second review). SCP URLs need no user (`github.com:o/n`); Windows paths are not URLs. A partial clone's
+  `git remote -v` line ends in its filter (`(fetch) [blob:none]`) and is read too (second review). A remote on the same
+  host wins, then `origin`. An issue without a clone opens the form on its usual folder without a worktree; a pull
+  request without one shows a message.
+- **New Session form:** `FormPrefill.worktree` preselects New worktree and the branch (not re-derived when the harness
+  changes). A pull request is an extra Source choice, "Pull request #N (…)", offered while the folder is its clone;
+  its hint names the session's base. On Create, `WorktreeService.create` runs the fetches (the base branch, then the
+  head), creates the branch and sets its upstream. The session's `baseRef` is the pull request's base on its remote
+  as a full ref (`refs/remotes/upstream/main`: `upstream/main` would mean a local branch of that name first, should one
+  exist; review), shown short (`upstream/main`) in the form, the Info view and Clean Up Worktrees. A pull request whose
+  head branch name is already a local branch (the author's own) gets
+  `pr-<N>-<slug>`, still tracking the head; a plain `git push` then refuses (`push.default=simple`), so the Source hint
+  and the "Work on pull request" prompt name `git push <remote> HEAD:<head>` (review). A fork's head, an unknown head
+  or a deleted one (`isRemoteHeadDeleted`, e.g. a merged pull request) is fetched from the base repository as
+  `+refs/pull/<N>/head:refs/sunbeam/pr/<N>`: a named ref, not `FETCH_HEAD`, which an autofetch can move (review),
+  deleted once the worktree started from it. It is outside `refs/remotes/` (second review), where git would make it the
+  branch's upstream (`branch.autoSetupMerge`, reproduced) and Sync would push a new `pr/<N>` branch to the base
+  repository. Such a branch has no upstream: `--no-track` on the CLI, and the upstream git set is removed after the Git
+  API's `createWorktree` (which cannot pass `--no-track`). Other worktrees keep git's own upstream rules.
+- **Fetching and sign-in (review):** each fetch runs through the Git extension's `Repository.fetch({ remote, ref })`
+  first, so its askpass signs in with the VS Code GitHub account (verified in VS Code 1.151.1: it runs
+  `git fetch <remote> <ref>` with the ref as given). A failed extension fetch is reported with git's `stderr`, not
+  retried (second review: the CLI's sign-in failure hid the real error). The git CLI (5-minute timeout,
+  `GIT_TERMINAL_PROMPT=0`, no askpass) runs only when the repository is not open in Source Control; a sign-in failure
+  there says to give git credentials (a credential helper such as `gh auth setup-git`, or an SSH remote).
+- **Rollback (review):** when the session does not start and the user removes the new worktree, its branch is deleted
+  while it still points at `startCommit`; before, only a branch merged into the base was, which a pull request's branch
+  never is, so a second Create failed on the existing branch. Rollback is offered only for a worktree this Create made,
+  never one a replacement inherited (second review).
+- **Prompts:** three required built-ins, "Work on issue", "Work on pull request", "Review pull request" (a review
+  turn: `{{findings}}`), with new variables `{{issue}}` / `{{pullRequest}}` (number and title, URL, description up to
+  20,000 characters; Sunbeam's findings format quoted in a description is replaced, so it cannot make the first prompt
+  a review turn, review). The form shows the prompt filled in: its default body, as the harness is chosen in the form,
+  with `{{base}}` the pull request's base, read after `PromptLibrary.ready()` so a repository replacement counts right
+  after activation (review). `{{base}}` and the push command's remote and branch are shell-quoted when they hold
+  characters a shell reads (`$`, `` ` ``, `;`…, which branch names may contain; second review). While the prefilled pull
+  request prompt is untouched and the pull request is no longer the Source, the prompt field warns that it was written
+  for that checkout (second review). Prompts using these variables are left out of the composer's `//` list and of the
+  slash-command fallback (second review); Run With… explains where to use them.
+- **Add Issue to Chat:** attaches `#N title` (the issue's URL, with its text) to the chat in use, else the one
+  connected session, else a pick, like Add Selection to Chat. Temporary and delegate sessions are never a target
+  (read-only chats; review).
+- **Choices made:** the issue prompt does not name the branch and the pull request prompts say "this working tree"
+  (the branch can be renamed in the form after the prompt was filled); the form's existing "Replace the open New
+  Session form?" question (#240) is shared through `SessionsPanel.newSessionWithPrefill`.
+- **Tests:** unit (`githubItems.test.ts`: element shapes, URLs, names, blocks, remotes and checkout plans;
+  `newSessionForm.test.ts`: issue and pull request prefills; `promptLibrary.test.ts`: the new built-ins) and
+  integration (`githubActions.test.ts`: menu contributions, forms from fake rows, the Replace question, unreadable rows,
+  the chat chip, and real fetches from a bare repository with `refs/pull/7/head`).
+- **Not checked by hand:** clicking the entries in a real GitHub Pull Requests view (needs a GitHub sign-in); the
+  tests pass objects of the verified shapes to the commands instead.
+- **Gate (2026-12-26):** `npm run check:full` passed: 988 unit tests, 276 integration tests, the packaging gate and the
+  VSIX smoke test. Two small changes after it (a 5-minute timeout for the fetches instead of git's 30 s default, and
+  each folder looked up once in the clone search) passed `npm run check` and the GitHub and Phase 7 integration
+  suites.
+- **Review committee (2026-12-26):** Claude, Antigravity and Codex reviewers; 12 findings fixed (the entries marked
+  "review" above). New tests: the extension's real GraphQL ref shape, a deleted head, hosts and SSH aliases, SCP URLs
+  with `:/` and `.GIT`, the quoted findings format, the fetch error, the push hint, rollback of an unchanged pull
+  request branch (kept once committed on), the named `pr/<N>` ref, a session in a linked worktree, and a delegate chat
+  in use (checked to fail without the fix). `npm run check:full` then passed: 992 unit tests, 278 integration tests, the
+  packaging gate and the VSIX smoke test.
+- **Second review committee (2026-12-26):** the same three reviewers; 10 findings fixed (marked "second review"
+  above). New tests: no upstream and no leftover `refs/sunbeam/` ref for a fork checkout, full refs in checkout plans,
+  `shellArg`, the extension-vs-CLI fetch error, SCP without a user, Windows paths, HTTPS hosts without a dot, a partial
+  clone's remotes, the stale prompt warning, and GitHub prompts in the slash fallback. `npm run check:full` then
+  passed: 994 unit tests, 278 integration tests, the packaging gate and the VSIX smoke test.
+
+## #39 — Flaky chat scroll-follow tests on slow runs ✅
+
+Branch: `fix/39-chat-scroll-flake`. The main cause (a covered test window that stops rendering) was fixed in #50.
+Requirements (user, recorded in #39): fix the remaining test race, give the waits more room, and clear the
+environment variable in the runner.
+
+- **Race (`chatScroll.test.ts`):** `scroll()` waited for any new webview report, then the test read the pin state at
+  once. A report already on its way (a resize settling) could arrive first and still show the old position, giving
+  "scrolling up stops following". `scroll()` now waits for the target state: at the top and no longer following, or
+  at the bottom and following. The separate "following again" wait after it is gone.
+- **Waits:** turn settled, runs opened and the opened card get 15 s instead of 5 s. They still end as soon as the
+  condition holds. The suite timeout is 120 s, so every wait can use its whole deadline and a failure names the wait.
+- **Runners:** `scripts/run-integration.mjs` and `scripts/vsix-smoke.mjs` delete `ELECTRON_RUN_AS_NODE` before
+  starting VS Code, so the integration tests, the VSIX smoke test and `check:full` now run from a shell inside VS
+  Code or another Electron app. `env -u` is no longer needed. The smoke test's CLI install step sets the variable on
+  its own.
+- **Acceptance (2026-12-24):** the suite passed 10 consecutive runs alone with one `yes` process per CPU (load average
+  up to ~18), started with `ELECTRON_RUN_AS_NODE=1` set.
+- **Gate (2026-12-24, with `ELECTRON_RUN_AS_NODE=1` set):** `npm run check:full` passed 970 unit tests, 270
+  integration tests and the packaging gate. The VSIX smoke test then failed to start ("Cannot find module …/workspace").
+  After the same fix in `vsix-smoke.mjs`, `npm run package:smoke` passed.
+
+## #309 — Open-handle report: false `Timeout` after `sessionService.test.ts` ✅
+
+Branch: `fix/309-session-service-test-timeout`. Running two or more tests of `sessionService.test.ts` sometimes
+printed "Open handles after the unit tests …: Timeout". No test left a timer: traced with `async_hooks`, the only
+ref'd `Timeout` left was mocha's own 5 s timeout timer for the report's `afterAll` hook. Mocha arms it once the hook
+returns its promise, so the first (synchronous) check does not see it, but every check after an `await` does. It
+showed up only when the first check found something still closing (the last test's agent pipes), which the settle
+loop then waited for; hence two tests and not every run. The #196 note that mocha's hook timer is not listed was
+wrong.
+
+- **Fix (`test/support/openHandles.ts`):** the report counts the hook's own timer (`this.runnable().timer`, while
+  ref'd) as its own, not as a leak. The handle list also leaves out the process's stdin/stdout/stderr
+  (`process.stdout`/`process.stderr`, and fds 0–2): when they are pipes or sockets they were listed as `Socket`
+  lines after every report. Only fds 0–2 are dropped, not every fd ≤ 2: on Windows stream handles report fd -1
+  (review). No product or test change.
+- **Checked by hand:** the two tests from the issue ran 8 times and the whole file 3 times with no report. A
+  throwaway test that leaves a 30 s timer and a listening server is still reported, as `TCPServerWrap, Timeout`
+  (one `Timeout`, not two) with only the server listed.
+- **Gate (2026-12-24):** `npm run check:full` passed with no open-handle report: 970 unit tests, 270 integration
+  tests, the packaging gate and the VSIX smoke test.
+
+## #130 — Dictation: small follow-ups from the #128 review ✅
+
+Branch: `fix/130-dictation-follow-ups`. Decisions: #130 and its comment of 2026-12-24 (the issue fixed scope and
+acceptance; the two small choices below are mine).
+
+- **First-run consent (`src/chat/osDictation.ts`):** the macOS `osascript` run gets 60 s (was 15 s) to leave time
+  for the "control System Events" prompt, and a timeout (`execFile` killed the child, `err.killed`) now maps to
+  `permission` instead of `failed`. Windows keeps 15 s, and a timeout there stays `failed` (no consent prompt).
+- **Shortcut hint:** the notices and the README say "your Dictation shortcut (System Settings → Keyboard →
+  Dictation)" plus Edit → Start Dictation, not "press Fn or 🌐 twice" (not every Mac's default).
+- **Absolute tool paths:** `/usr/bin/osascript`; `windowsPowerShell()` joins `%SystemRoot%` (fallback
+  `C:\Windows`) with `System32\WindowsPowerShell\v1.0\powershell.exe`.
+- **Dead code:** removed `PromptEditors.reveal` (no callers since #128).
+- **Review fixes (PR #323, three reviewers):**
+  - The longer wait let a late consent start dictation in whatever app was in front. The AppleScript now takes VS
+    Code's process id (`process.ppid`: the extension host is a child of VS Code's main process, which owns the menu
+    bar; checked with `ps`) and acts only on that process, and only while it is frontmost. Otherwise it returns
+    `notFrontmost` (new failure: "another app came to the front … click the mic again") or `noApp` (`failed`, with
+    the manual steps). Dry-run by hand (click replaced by a return): VS Code → would click, Finder → `notFrontmost`,
+    an unused id → `noApp`.
+  - A second mic click during the wait started a second run, which found Stop Dictation and reported `noMenuItem`.
+    `Dictation.start()` now returns the start under way (shared by the chat and the prompt editor).
+  - The website's privacy page (`site/src/pages/docs/privacy/index.astro`) had the old Fn/🌐 hint.
+- **Tests:** unit (`osDictation.test.ts`): a timeout maps to `permission`, a non-timeout error still to `failed`;
+  `notFrontmost` and `noApp`; the PowerShell path; the macOS notices name the user's shortcut setting and no Fn/🌐
+  key. Integration (`dictation.test.ts`): a click while a start is pending joins it, a later click starts again. Not
+  exercised: a real first-run consent prompt, and Windows (no Windows machine).
+
+`npm run check:full` passed (2026-12-24, after the review fixes): 970 unit tests, 270 integration tests,
+the packaging gate and the VSIX smoke test.
+
+## #137 — Flaky shell tool calls test: "setting off" timed out waiting for turn end ✅
+
+Branch: `fix/137-shell-changes-flake`. Requirements and decisions: #137 and its comment of 2026-12-23. In one full
+run (2026-12-10) "setting off" timed out after 15 s on "turn end". A `shell-changes` turn takes about 2 s (a
+1.5 s sleep and one `node` terminal), so the timeout was not the limit. The run left no diagnostics and the flake
+did not reproduce, so the cause is unconfirmed. Most likely it is one of the #143 causes (that suite failed in the
+same run): the chat tab was hidden after "composer ready" (`retainContextWhenHidden: false`, and `reloading()`
+clears the rendered report), or the Send `testClick` was dropped (it is acknowledged even when the click does
+nothing).
+
+- **Fix (`shellChanges.test.ts`, user decision: the #143 approach):** the suite tests the shell tool card, not the
+  composer. `run()`, shared by all three tests, sends the prompt with `api.sessions.prompt` (15 s deadline), waits
+  for `idle` in the store, then opens the chat and waits for the rendered walkthrough. The waits that read the
+  rendered report (walkthrough, "changed files", the "setting off" tool card) show the chat again whenever they
+  find its tab hidden (`waitForChat`), so a hidden tab no longer fails them. If a wait times out, the error adds the
+  session state, transcript size, the `call-sh` tool call's status, whether the chat is open and visible, how often
+  it was shown again, and the rendered item kinds. No product change.
+- **Gate (2026-12-23):** the suite alone (`MOCHA_GREP="shell tool calls"`) passed 10 of 10 runs with one `yes`
+  process per CPU running (load average up to ~14). `npm run check:full` passed: 966 unit tests, 269 integration
+  tests, the packaging gate and the VSIX smoke test.
+
+## #272 — Flaky prompt suggestions test: next list read as "still shown" after Send ✅
+
+Branch: `fix/272-suggestions-flake`. The suggestions test (since #291 "grey text in the empty input, Tab takes
+it …") sometimes failed at "hidden after Send". After the click it waits for the reported input to be empty, then
+checks the grey text. The host keeps only the webview's latest report, and the `speed-suggestions` turn had no
+steps worth waiting on, so the mock could finish it and send the same list again before the 20 ms poll read the
+report. The report then already showed the next turn's suggestion.
+
+- **Fix (`speed-suggestions.json`, `chatSpeedSuggestions.test.ts`):** each turn of the scenario starts with a
+  500 ms `sleep` (the issue's suggested hold), so the report that cleared the input is read before the next list
+  can arrive. The "hidden after Send" message also names the store's `promptSuggestionsSeq` then and at Send, so a
+  lost race shows as such. It is not asserted: the store moves before the report shows the new list, so a host
+  stall could fail a valid report (review). No product change. A signal-based hold (the test releasing the
+  mock) would need a new mock↔test channel; not worth it for one assertion.
+- **Gate (2026-12-23):** the suite alone (`MOCHA_GREP="Speed and prompt suggestions"`) passed 10 of 10 runs.
+  `npm run check:full` passed: 966 unit tests, 269 integration tests, the packaging gate and the VSIX smoke test.
+
+## #206 — Flaky review test: cursor line checked before the finding link's selection ✅
+
+Branch: `fix/206-review-selection-flake`. The #164 test "findings render as cards; the link opens the file …" failed
+once under the full suite with `selection.active.line` 0 instead of 2. The test waited only until `math.ts` was the
+active editor, then checked the cursor at once. The click reaches the host asynchronously (webview message →
+`LinkService.openLocation` → `showTextDocument` with a selection), so the file can become active before the
+selection is applied. The issue's other guess, the finding 1 click opening the file first, does not apply: finding 1
+is `missing.ts`, which has no link.
+
+- **Fix (`test/integration/review.test.ts`):** after the file opens, wait for the cursor on line 3 as well. If that
+  wait times out, the final `assert.equal` still reports the line actually found. No product change.
+- **Gate (2026-12-23):** the test alone (`MOCHA_GREP="findings render as cards"`) passed 20 of 20 runs, and the whole
+  review suite (`MOCHA_GREP="Code review \(integration"`) 5 of 5. `npm run check:full` passed: 966 unit
+  tests, 269 integration tests, the packaging gate and the VSIX smoke test.
+
+## #276 — Flaky drawn tooltip test: native titles in the test report ✅
+
+Branch: `fix/276-tooltip-flake`. The #125 test "buttons show drawn tooltips" failed once under the full suite with
+`toggle-plans` and `review-committee` still having a native `title`. Root cause, not timing in the assertion: every
+`update` renders the header and composer and calls `reportRendered()` in the same task, while the tooltip observer
+moves a new `title` to `data-tooltip` a microtask later. The report then shows a native title that the user never
+sees (microtasks run before paint). Whether a later report (a click's animation frame, a resize) replaced it
+depended on message timing. The committee button made it worse: it compared its native `title`, which is empty once
+moved, so it set the title again on every composer update.
+
+- **Fix (`src/chat/webview/tooltip.ts`, `main.ts`):** `Tooltips.flush()` handles the observer's pending records
+  (`takeRecords()`) at once; `reportRendered()` calls it first, so a report never shows a title the observer has
+  not moved yet. The committee button compares `tooltipOf()`, like `setIconButton`.
+- **Test (`chatWalkthrough.test.ts`):** after two `chat.showPlans` updates with no tooltip shown (no later report
+  follows), the report has no native title. Against the old webview code this fails every time with the issue's
+  exact error. Hovers are sent again (up to 3 tries, 2 s each) when the pending tooltip was dropped: one of 11 runs
+  timed out waiting for the plan toggle's tooltip. A drop-reason probe in 8 further runs did not reproduce it; a
+  window blur or a stray pointer event during the 500 ms delay hides a pending tooltip by design, so the test
+  hovers again instead of the webview changing.
+- **Gate (2026-12-23):** the walkthrough suite (`MOCHA_GREP="turn walkthrough"`) passed 10 of 11 runs with the fix
+  before the re-hover (the failure: the dropped hover above), then 3 of 3 with it. `npm run check:full` passed: 952
+  unit tests, 269 integration tests, the packaging gate and the VSIX smoke test.
+- **Review fix (2026-12-23, review committee, all three reviewers):** `flush()` could start a second report in the
+  middle of its batch. A change to the shown button's title called `onChange()` → `reportRendered()` inside the loop,
+  and that report's `flush()` found the queue already taken, so the batch's later buttons still had native titles. It
+  happens when the hovered `toggle-plans` and `review-committee` change in one update. `handle()` now moves every
+  title first and settles the shown tooltip once afterwards: it hides it when the button is gone or has no tooltip,
+  otherwise it repositions it and calls `onChange()`. A removed button is no longer positioned before being hidden.
+  From `flush()` it never calls `onChange()`, because its caller reports next. Not covered by a test: the host keeps
+  only the last report, and the correct one replaces the extra report right away. After the fix, the walkthrough and
+  composer suites passed 3 of 3 runs, and `npm run check:full` passed again (952 unit, 269 integration, packaging
+  gate and VSIX smoke).
+
+## #136 — Keep temporary run cards across history replay
+
+The original chat sets its visible run cards aside when a history replay begins and puts each back when the replay
+completes, at the end of the turn it was in (`src/model/replayCards.ts`).
+
+- **Placing**: the user prompts from before the replay are matched with the replayed ones, from the last `/clear`, by
+  message ID where the agent keeps it, else by text and order. A prompt the agent replays with another text is matched
+  by its position between its matched neighbors; one it does not replay leaves its cards at the nearest earlier turn, or
+  before the first prompt. A card whose own prompt fell out of the cache goes right before the next one.
+- **After the replay, not during it** (the issue suggests inserting while prompts arrive): prompts sent in chunks are
+  final by then, and prompts on both sides of a gap are known. Nothing new is stored.
+- Only a replay without any prompts puts the cards at the end; it is logged. Runs started during the replay go to the
+  end too. Updates during the replay still reach their card, and the transcript limit applies.
+- **Tests**: `replayCards.test.ts` (between, before and after prompts, repeated and missing prompts, chunks, two
+  reloads) and the mock agent reload in `temporarySessions.test.ts`, which checks the position over two reloads.
+
+## #303 — Archiving a session mid-turn: cancelled turn end, no error ✅
+
+Branch: `archive-mid-turn-303`. Bug: Archive (or Close) during a running turn sent only `session/close`, waited up to
+2 s and killed the agent. The SDK then rejected the running `session/prompt` (v1) or the idle waiter (v2) with "ACP
+connection closed": an error toast for an archive the user had just confirmed (an error log for a queued prompt). On v1
+the turn had no end, and tool calls stayed in progress under the "Archived" banner. Decisions (user, recorded on the
+issue): send `session/cancel` first with a short wait; cover every user stop (Archive, Close, the replacement paths,
+Delete, Forget); open tool calls end as cancelled in the whole tree.
+
+- **Cancel before close** (`SessionService.close`): when the turn is active, queued prompts go back to the composer
+  (the turn's end must not send them), then `session/cancel` and up to `STOP_TURN_WAIT_MS` (1 s) for the turn to end
+  (v1 prompt response, v2 idle). An agent that answers in time ends the turn itself with `cancelled` and its last
+  tool-call updates. A failed cancel is only logged; the close goes on as before (`session/close`, up to 2 s, kill).
+- **No error**: connections shut down on purpose (Archive, Close, Delete, Forget) are remembered (`stopped`, a
+  `WeakSet` of connections). A prompt they cut off resolves as `cancelled` instead of rejecting, so neither the chat
+  nor the queue reports it. Crashes are unchanged: the prompt still rejects after `settle()` and the crash toast and
+  banner appear (the phase 8 "crash mid-turn" test).
+- **Cancelled turn end** (`SessionStore.endStoppedTurns`, called by `close` after the process stopped): in the
+  session and all its subagents, tool calls still pending (or without a status) or in progress become `cancelled`.
+  Each turn still open (a `turnStart`, or a reported `running`/`requires_action` state) gets a `cancelled` turn end
+  and an idle reported state. A turn the agent already ended is left alone, so there is never a second turn end.
+- **Tests**: new mock scenarios `stop-mid-turn` (v1 and v2: a running tool call, then waits for the cancel) and
+  `stop-mid-turn-hangs` (the same, ignoring `session/cancel`, so the 1 s wait runs out). Unit tests in
+  `sessionService.test.ts` archive mid-turn for both protocols and both scenarios: the prompt resolves, one
+  `cancelled` turn end, the tool call cancelled, the queued prompt back in the composer, no issue. A store test covers
+  the subtree rules and that a second call adds nothing. The integration test in `phase8.test.ts` sends through the
+  chat (the path that showed the toast), archives with the command after the "still working" confirmation, and checks
+  no toast, the rendered turn end and no running tool line, for v1 and v2. All of these fail without the fix.
+- **Review fixes** (committee review of PR #308):
+  - A refused Delete takes its connection out of `stopped` again and sends prompts queued meanwhile; later errors are
+    reported as before.
+  - While a connection is stopping, no prompt reaches it: `prompt()` refuses, typed or steered input is queued (and
+    back in the composer once the session closed), and the queue does not drain into it.
+  - Startup commands stop when the session is stopping or closed, or when a command ends `cancelled` (Stop, Archive,
+    Close). An initial prompt left unsent goes back to the composer instead of being lost or failing with a toast.
+  - Close of a session whose agent is gone already (a crash) changes nothing: no turn end is invented.
+  - The 1 s limit covers sending `session/cancel` too, so an agent that stops reading its input can't hold the close.
+  - `endStoppedTurns` takes the scope from `openTurns`, read when the stop begins: only those turns' tool calls are
+    cancelled, never ones of earlier turns or an idle session. They are set directly, not through `apply`, so
+    Modified Files does not see old diffs again. `onDidUpdateToolCall` still fires, and `ShellChangeTracker` now
+    counts `cancelled` as finished. When the agent ended the turn itself, its walkthrough shows those commands as
+    cancelled instead of "no exit status".
+- **Not changed**: windows closing (deactivate) still drop their connections without a cancel.
+
+## Website: chat screenshot, last placeholder
+
+Branch: `site-chat-screenshot`. The last placeholder (Features → "A chat tab per session", noted as a GIF of
+prompting and a permission card) is filled with the user's light and dark captures of a chat tab
+(`site/src/assets/chat-*.png`, 2× crops with opaque backgrounds, shown with `natural` and `framed`). They show review
+findings with fix buttons, Fix All and the prompt box, which matches the section's text about Review; the alt text
+describes that, not the old GIF note.
+
+- `ScreenshotPlaceholder.astro` had no uses left and is removed; `site/README.md` now describes `ThemedScreenshot` only.
+- `DocsLayout`'s prose spacing rule targeted the placeholder only, so the docs screenshots live since #306 had no
+  vertical margin; it now targets `.themed-screenshot` (24px above and below).
+- Not deployed yet.
+
+## Website: docs screenshots, light and dark
+
+Branch: `site-docs-screenshots`. Three more placeholders are filled with the user's light and dark captures, copied to
+`site/src/assets/`: the New Session form on Getting started (`new-session-*`), the Sessions panel (`sessions-panel-*`)
+and the Session Info panel (`session-info-*`) on Features. The Features GIF placeholder (prompting and a permission
+card) stays.
+
+- **`ThemedScreenshot`** gets two options for 2× panel crops: `natural` caps the figure at half the narrower image's
+  pixel width (srcset 1× and 2×), so a narrow panel is not blown up to the column width; `framed` adds a 1px border
+  and rounded corners, because these crops have opaque backgrounds. The landing page's hero is unchanged.
+- **Alt text** describes what the captures show, which differs a little from the old placeholder notes: the New Session
+  capture has Current branch selected, not a new worktree, and the Sessions panel capture shows delegates and the
+  Temporary group, not custom groups.
+- Each pair differs by a few pixels (12–24 px), so toggling the theme moves the content below by up to 25 px.
+- **Checked** with `astro preview` in VS Code's browser: each page shows the version for its theme and switches with
+  the toggle; the Sessions panel renders at 274 px, Session Info at 370 px, the New Session form up to 821 px.
+- **Deployed 2026-12-20** after merging #306 (Worker `soliscode-sunbeam`, version
+  `bc0f4478-22b4-4f9c-acf6-b6b91a64960f`). Live checks: Getting started has no placeholder left, Features one (the
+  chat GIF), the WebP images are served (200, `image/webp`), redirects and the 404 page behave as before.
+
+## Website: landing page screenshot, light and dark
+
+Branch: `site-hero-screenshot`. The landing page's overview placeholder ("The Sessions panel (left), a chat tab and the
+Session Info panel (right)") is filled with the user's two window captures (3696×2242, transparent margins with the
+window shadow), copied to `site/src/assets/sunbeam-screenshot-{light,dark}.png`.
+
+- **`ThemedScreenshot`** (`site/src/components/`): renders both through Astro's `<Image>` (WebP, srcset 640–2560 px,
+  about 30–480 KB each instead of 1.7 MB) and shows the one matching `data-theme` on `<html>`, with the same CSS
+  approach as the web kit's logo. The theme toggle and the OS preference switch it at once. The hidden one is
+  `display: none`, so the accessibility tree has the image once. Both versions are downloaded: checked in the
+  browser, lazy loading does not skip the hidden one.
+- **Checked** with `astro preview` in VS Code's browser: dark theme shows the dark capture, light the light one, and
+  toggling switches it. The site is excluded from the VSIX (`site/**` in `.vscodeignore`).
+- **Deployed 2026-12-20** after merging #305: `npm run deploy` in `site/` (Worker `soliscode-sunbeam`, version
+  `82d59704-a4d1-47a2-849e-99e1f38bcde8`). Live checks: `/sunbeam` → 307, `/sunbeam/` 200 with both images in the
+  page, the dark WebP served (200, `image/webp`), docs 200, a missing page 404, `soliscode.com/` 200.
+
+## #302 — Archiving a session while it reconnects ✅
+
+Branch: `fix-302-archive-during-reconnect`. Bug: `setArchived` closes only a connected session, so a session archived
+while it reconnected was only marked archived. The reconnect then finished, marked it connected and ran its startup
+commands. The result was an archived session hidden from the Sessions panel with its agent still running. Decisions
+(user, recorded on #302): abort the reconnect instead of waiting and closing; cover the start-fresh path (#152) too;
+keep archiving a reconnecting session without the "still working" confirmation.
+
+- **SessionService**: each reconnect in flight has an attempt record (`attempts`). Archiving the session (the
+  record's `archived` going from false to true, seen by the store's record listener) abandons the attempt. A session
+  already archived when its reconnect began is reconnected on purpose (the chat's Reconnect on an archived session),
+  until it is unarchived and archived again. `doReconnect` checks before launching (after the registry wait and the
+  launch slot), after the agent starts and after `session/load`/`session/resume`. An abandoned attempt shuts the new
+  connection down, clears the "Reconnecting…" issue and returns the new outcome `archived`. No startup commands run
+  and no "Reconnected" divider is added.
+- **Review fixes** (committee review of PR #304):
+  - An agent that is loading or resuming when the session is archived is shut down at once, so a load that never
+    answers can't keep the agent or a reconnect slot. The failed request then ends as `archived` and the cached chat
+    is shown again.
+  - Every failure path (outer catch, connect, load/resume, start fresh) returns `archived` for an abandoned attempt.
+    It no longer shows a failure, saves `reconnectFailed` or triggers the "could not be reconnected" warning.
+  - Callers share one promise per reconnect, which reconnects again after an abandoned attempt if the session was
+    unarchived meanwhile. A Reconnect asked for while the session is archived does not join the abandoned attempt:
+    it reconnects on purpose once that attempt ends.
+  - Import Sessions does not count `archived` as a failed import. A delegate whose turn was cancelled while it
+    reconnected ends as cancelled whatever the reconnect's outcome.
+  - Known limit: during start fresh (#152), `session/new` is not interrupted on archive. That keeps the decided
+    "replacement takes its place, archived and closed" behavior; an agent that never answers `session/new` stays
+    until the window closes.
+- **Start fresh** (#152): if the old session was archived while its replacement was created, the new session takes
+  its place archived. It is closed before the old cache is removed and before chat tabs follow it
+  (`onDidReplaceSession`), and no startup commands run. It keeps the `startedFresh` outcome, so delegate runners
+  still follow the replacement.
+- **Delegates**: the `archived` outcome ends a delegate's turn as cancelled, as before (#236).
+- **Tests**: unit tests in `test/unit/phase8.test.ts` run against the mock agent, with an optional
+  `rerunOnReconnect` startup command in the rig:
+  - archived while waiting for the registry: nothing launched
+  - archived while `session/load` hangs (new scenario `reconnect-load-hangs`): agent stopped at once, no failure
+    remembered, cached chat shown, no startup command
+  - archived then unarchived during a slow load (new scenario `reconnect-load-slow`): reconnects after all, and the
+    startup command is sent, as the control for the other checks
+  - archived before the reconnect began: still reconnected
+  - archived on purpose, unarchived and archived again: abandoned
+  - a Reconnect after archiving during the automatic one: reconnected on purpose, launched once
+  - a never-prompted session archived while started fresh: closed before the replace event, no startup command
+
+  The Import Sessions change has no automated test (it is covered only by the VS Code integration suite, which
+  doesn't archive during an import).
+
+## #297 — Release 1.0.0 on the VS Code Marketplace ✅
+
+Branch: `release-1.0.0`. Decisions (user, recorded in #297): the 1.0.0 VSIX is uploaded by hand on the Marketplace
+manage page (publisher `soliscode`, created 2026-12-20), as a normal release, not a pre-release; Open VSX is
+deferred to #299; the never-published `[0.0.1]` changelog notes are folded into `[1.0.0]`. Azure DevOps global PATs
+are retired on 2027-01-27, so later releases publish from GitHub Actions with `vsce publish --oidc` (#298).
+
+- **Manifest**: version `1.0.0` (and the lockfile); added `homepage` (the website, #289), `bugs` and ten `keywords`.
+  `"private": true` stays: vsce 4.1.1 packages without a warning, and it guards against an accidental npm publish.
+- **CHANGELOG**: one `[1.0.0]` entry describing the first release, taken from the README.
+- **README**: removed "pin" from the Sessions panel features (Pin / Unpin was removed in #102); same fix on the
+  website's landing and Features pages. Relative links become `github.com/soliscode/sunbeam/blob/HEAD/…` in the
+  VSIX (the repository is public); the README has no images, only screenshot placeholders in HTML comments.
+- **Regression fixed**: the unit test "v1: store dump matches the golden snapshot" failed on `main` since #293 added
+  `startedAt` / `endedAt` to thought messages without updating `test/golden/store-v1.json`; regenerated (only those
+  two fields changed).
+- **Checks**: `npm run check:full` passes (including `package:smoke`, which installs the VSIX into a clean VS Code);
+  the VSIX also installs as `soliscode.sunbeam@1.0.0` into a throwaway profile of VS Code 1.151.1. `vsce package`
+  prints no warnings.
+- **Published 2026-12-20**: merged in #300 (197f343). The VSIX built from `main` (SHA-256 `c3b4ba55…bbb3`) was
+  uploaded by hand on the manage page and passed Marketplace verification. The gallery API lists `soliscode.sunbeam`
+  1.0.0 under publisher SolisCode, and `code --install-extension soliscode.sunbeam` installs v1.0.0 into a clean
+  profile. Tag `v1.0.0` (annotated, on 197f343) and the GitHub release "Sunbeam 1.0.0" carry the same VSIX, with the
+  changelog entry as notes. Release steps for the next version: #298 (GitHub Actions, `--oidc`), #299 (Open VSX).
+
+## #289 — Project website at soliscode.com/sunbeam ✅
+
+Branch: `sunbeam-site`, merged in #290; deployed 2026-12-20 after the Marketplace listing went live (#297).
+Decisions (user, recorded in #289): the primary button links to the Marketplace listing, so `npm run deploy` waited
+until `soliscode.sunbeam` was published; the quick start is `code --install-extension` plus first steps; the docs are
+several pages.
+
+- **Site** (`site/`, standalone Astro 7.5.2 project with web kit v1.0.0 and wrangler 4.176, Node ≥ 22.23.4, the
+  Astro minimum): landing page (hero with `media/icon.svg`, features, supported agents, quick start, requirements,
+  MIT note), six docs pages (Getting started, Features, Harnesses, Presets and start options, Settings, Privacy) and
+  a 404. All text comes from the README and `package.json`. Screenshots are dashed `ScreenshotPlaceholder` boxes
+  that say what each should show. `site/README.md` has the commands and the deploy notes.
+- **Serving under /sunbeam**: `base: '/sunbeam'` and `outDir: './dist/sunbeam'`; `wrangler.jsonc` serves `./dist`
+  with routes `soliscode.com/sunbeam` and `soliscode.com/sunbeam/*` (no custom domain). Cloudflare looks up assets
+  by full path, so this gives the trailing-slash redirect and the nearest `404.html` without `assets.base_path`,
+  whose redirect behavior under a base path the docs do not state. Checked with `wrangler dev`: `/sunbeam` →
+  307 `/sunbeam/`, deep links 200, misses at any depth 404 with the Sunbeam 404 page. `wrangler deploy --dry-run`
+  accepts the config and warns that the routes serve assets on a configured path (that is this mapping).
+- **Kept out of the extension**: `site/` is in `.vscodeignore` (already covered by its `**` allowlist;
+  `package:check` lists no `site/` files), ignored by ESLint, and its `node_modules`, `dist` and generated
+  `.astro/` are ignored by Prettier, markdownlint and cspell. Its own sources (config, `links.ts`, `README.md`)
+  still go through Prettier, markdownlint and cspell. The root `tsconfig.json` and Knip only cover `src/`, `test/`
+  and `scripts/`.
+- **Small choices**: shared URLs, the pitch and the base-path `url()` helper live in `site/src/data/links.ts`;
+  docs pages are `.astro` (no MDX integration and no syntax-highlighting colors), styled by a scoped `.prose` block in
+  `DocsLayout.astro` that uses only kit tokens; the hero imports the extension icon from `../media`, allowed in the
+  dev server through `vite.server.fs.allow`.
+- **Checks**: `npm run build` in `site/` has no warnings; every internal link and asset under `/sunbeam` returns
+  200 in `astro preview`; click-through in VS Code's browser in light and dark themes at 390 px and desktop
+  widths (mobile menu, theme toggle, docs sidebar, tables scroll sideways on a phone), no console errors other than
+  the expected 404 status on the 404 page. `npm run check` and `npm run package:check` pass.
+- **Deployed 2026-12-20** with `npm run deploy` in `site/` (Worker `soliscode-sunbeam`, version
+  `73bf8ab6-315a-4b95-a6fa-a4b64c214313`, routes `soliscode.com/sunbeam` and `soliscode.com/sunbeam/*`). Live checks:
+  `/sunbeam` → 307 `/sunbeam/`; `/sunbeam/` 200 "Sunbeam · SolisCode", with the install button linking to the live
+  listing; `/sunbeam/docs/harnesses/` 200; `/sunbeam/docs/nope` 404 "Page not found · Sunbeam · SolisCode";
+  `https://soliscode.com/` 200 "SolisCode" (still the homepage).
+
+## #250 — Shell change snapshots: same-size rewrites ✅
+
+Branch: `feature/250-snapshot-racy-clean`.
+
+- **Cause (confirmed)**: `snapshotTree` copied the real index into a temporary one with `fs.copyFile`, which gives
+  the copy a fresh mtime. Git trusts an entry's stat data when the entry is older than the index file; entries as new
+  as the index ("racy clean") are re-hashed by content. With the fresh mtime every entry looked older, so a file
+  rewritten to the same size within the timestamp tick of its index entry was recorded with its committed content.
+  This affected real snapshots too, not only the test (e.g. a same-size `sed -i` right after a commit). Shown with
+  `git diff-files` against both copies: the real index and a copy that keeps the mtime report the file, a
+  fresh-mtime copy does not.
+- **Fix** (`snapshots.ts` `copyIndex`): the copy keeps the original's atime and mtime (`fs.utimes`; `Date`
+  truncation to milliseconds only makes the copy older, so no entry loses its racy status). If the copy or the
+  timestamp fails, the temporary index is removed and `add` hashes everything (slower, correct).
+- **Tests**: a deterministic unit test forces the racy case (`core.trustctime=false`, the file and the index
+  backdated to the same mtime) and failed before the fix with the issue's `'one\n' !== 'two\n'`. The snapshot suite
+  passed 50 runs in a row. The old flake could not be reproduced in 30 runs before the fix (it needs a second
+  boundary between the rewrite and the copy).
+
+## #114 — Session Info: "Last turn" row ✅
+
+Branch: `feature/114-last-turn-row`. Decisions (user, recorded in #114): the row is the last one under Environment.
+It summarizes the latest finished turn since the last `/clear` and is hidden when that turn did no work. While a new
+turn runs, the previous row stays.
+
+- **Model** (`transcriptSearch.ts`, next to `clearedFrom`; not in `turnSummary.ts`, where it would make an import
+  cycle with `SessionStore`): `lastTurnEnd` returns the last `turnEnd` item after the last `/clear` when it has a
+  walkthrough. Only turns that did work get one. It walks back only to the last turn end; a `/clear` after it
+  hides it, so Session Info's refreshes do not scan the whole transcript (review).
+- **View** (`infoPresentation.ts` `lastTurnRow`, `InfoTreeProvider` `lastTurn` element): the description is the chat
+  card's headline (`walkthroughHeadline`, now shared from `chatPresentation.ts`) plus `costDifference`. The tooltip
+  adds the context change and lists files (relative to the effective cwd), commands (`✓` / `✗` / `•` with their exit
+  status) and steps, cut at 10 rows per list. Subagents (drill-in) use their own transcript.
+- **Click**: the hidden command `sunbeam.info.openLastTurn` opens the chat with a `scrollToItem` target for the
+  `turnEnd` item. `chatItemIdOf` now maps a `turnEnd` item that has a walkthrough to its card (`<id>w`).
+  `InfoPanel` gets `chat` (only `open`) as a new dependency.
+- **Chat webview** (review): scrolling to a walkthrough opens it when collapsed. While walkthroughs are hidden, it
+  shows that one card until the setting changes, the way #231 reveals a hidden tool card (`revealedWalkthroughs`).
+  A new scroll also moves the highlight: before, an earlier highlight within its 1.5 s stayed, so two cards were
+  highlighted and the test report named the first.
+- **Limitation**: replayed history gets no walkthrough (#73). After a reconnect that replays the history, the row is
+  hidden until the next turn that does work, just as the chat card disappears.
+- **Tests**: unit tests for the row (counts, cost, `—`, tooltip and its cut, hidden cases, a turn after `/clear`, the
+  running turn) and for the click target resolving to the walkthrough card. The integration test in
+  `chatWalkthrough.test.ts` checks that the command opens a collapsed card, and that it shows a card while
+  walkthroughs are hidden and forgets it once the setting changes.
+
+## #159 — MCP servers: MCP marketplaces (PR C) ✅
+
+Branch: `feature/159-mcp-marketplaces` off `main` (after PR B, #284). Decisions: #159 comment of 2026-12-17.
+
+- **Verified live (2026-12-17):** the Official (`https://registry.modelcontextprotocol.io`) and GitHub
+  (`https://api.mcp.github.com`) registries both serve `GET /v0.1/servers` with `search`, `limit`, `cursor` and
+  `version=latest`; entries use the `server.schema.json` of 2025-09-29 / 2025-12-11 (`packages`, `remotes`, `_meta`).
+  The GitHub one adds `readme`, `license` and the repository under the publisher-provided `_meta`.
+- **Registry module** (`src/mcp/mcpRegistry.ts`, no VS Code API): parsing (unnamed entries dropped, only http(s)
+  links), the install options (remotes first, pinned packages, `{VAR}` → `${env:VAR}`, secret and required variables
+  as templates, defaults used, optional ones listed), server names, marketplace URL rules and `RegistryClient` (15 s,
+  5 MB, 5-minute cache).
+- **Host** (`McpManager`): the marketplaces (workspace values only when trusted), search per enabled marketplace in
+  parallel, Load More, details and Install from the entries it fetched (the webview never sends an entry back), links
+  opened only when a detail showed them, marketplace writes through the shared settings queue.
+- **Deviation:** registries give no display name, so custom marketplaces are labelled with their host. The README is
+  shown as plain text (not rendered Markdown): it is untrusted remote content, and the Markdown renderer would grow
+  the bundle several times over.
+- **Tests:** unit `mcpRegistry.test.ts` (live shapes); integration `mcpMarketplaces.test.ts` against a mock
+  registry on localhost (the real ones are never called; the built-in GitHub marketplace is turned off there). The
+  MCP suites now close the panel in their teardown instead of calling `dispose()`, which also dropped the shared
+  manager's listeners for every later suite.
+- **Review fixes (2026-12-17, committee of three):** registry values holding `${…}` (Sunbeam's own template
+  syntax) make an option uninstallable, so an entry cannot read your environment; secret literals become
+  `${env:NAME}`, header and template defaults are used, `{VAR}` in env values is listed, an empty value counts as
+  unset; required arguments without a value are listed under "Required" in the install notes; a package without a
+  version is not installable (OCI: a tag or digest after the last `/` counts as pinned); OCI images from a non-Docker
+  Hub `registryBaseUrl` get its host (a different host is refused); npm always gets `-y`; an optional named argument
+  with no value or value hint is a flag. The client refuses a large `Content-Length` and streams the body, stopping at
+  5 MB; its cache drops expired pages and keeps at most 100. Marketplace URLs are canonical (lower-case host, no
+  default port, no `/v0` or `/v0.1`, no trailing slash; a bare `?` or `#` is refused), so a built-in written
+  differently counts as a duplicate. Load More sends the query of the results shown, is disabled while in flight,
+  skips names already shown and keeps the cursor after an error. Install names the detail snapshot it was shown
+  from; the host keeps only that one and clears its results and links when the panel closes.
+
+## #159 — MCP servers: Manage MCP Servers tab and Session Info list (PR B) ✅
+
+Branch: `feature/159-mcp-manager` off `main` (after PR A, #282). Decisions: #159 comment of 2026-12-17.
+
+- **Catalog** (`src/mcp/mcpServerCatalog.ts`, pure): form ↔ entry (`formFromEntry` tolerates invalid entries,
+  `entryFromForm`), `formProblems` (name, command or http(s) URL, variable and header names, secret literals unless
+  carried over unchanged, the same rule in every scope), the rows (`configuredServers`: managed, workspace, user, with
+  `replacedBy` and `removes`), `.mcp.json` and harness read-only rows, `renameInPresets`, `unsupportedBy`.
+- **Host** (`src/views/McpManager.ts`, `sunbeam.manageMcpServers`): writes are serialized; managed servers through
+  `ManagedMcpServers.set`/`replace` (new: a rename that keeps the position); settings scopes keep key order. A rename
+  updates the user and workspace presets only when the renamed entry wins (managed > workspace > user); a name taken
+  in the same scope is refused. The Workspace scope needs a trusted workspace with a folder. Remove confirms and
+  removes only an unchanged entry. `.mcp.json` approval is read with the new `McpJsonApprovals.decision` (never asks).
+  `.mcp.json` files are not watched: read again when the panel becomes visible and on Refresh.
+- **Transport notes:** the harness probe now records the agent's MCP capabilities (`HarnessProbeResult.mcp`), so a
+  server whose transport an enabled harness cannot take says "Not passed to …".
+- **Entry points:** the command (Command Palette, AI Sessions `…` menu after Manage Presets) and a
+  "Manage MCP Servers…" button in the shared MCP picker (New Session, Manage Presets).
+- **Session Info:** `SessionService.mcpServersFor` returns what it sent (name, transport, source) and skipped; kept on
+  `SessionLive.mcpSetup` (memory only) and shown in a collapsed "MCP Servers" section; before the first setup in this
+  window the section shows the selection. Plugin-provided servers wait for #90.
+- **Review fixes (committee of 2026-12-17, 16 findings):** URLs with a user name or password are refused and shown
+  as `•••@`; `${…}` templates in URLs validate (a placeholder stands in); `url` wins over `command` in the form as in
+  the parser; rows carry the stored key (names with spaces around them) and a revision, so a form opened on an older
+  entry cannot save; writes go through `serializedSettingsWrite`; workspace rows are read-only and Remove refuses in
+  an untrusted workspace; a workspace rename changes only workspace presets; a rename onto a higher scope's name is
+  refused; a failed preset write undoes the rename; panel states are numbered (an older one is dropped) and errors
+  stay until the next action; Remove says which server takes over; values with line breaks survive an edit; a
+  skipped command shows as configured (never expanded); the checkbox and picker button layout. Tests: VS Code can
+  still bring back an older `globalState` value after a quick run of writes (#184, after `ConsistentMemento` has
+  confirmed the write), so the MCP manager suite clears managed servers until they stay empty and the Manage Presets
+  MCP test starts from none.
+- **Tests:** unit `mcpServerCatalog.test.ts`, a Session Info case in `mcpServers.test.ts`, probe tests; integration
+  `mcpManager.test.ts` (add managed through the form, secret refused, rename into presets, default toggle, Remove
+  with confirmation, workspace `null` entry).
+
+## #159 — MCP servers: managed scope, default set, Default/Custom in presets and New Session (PR A) ✅
+
+Branch: `feature/159-mcp-servers` off `main`. #159 is split into stacked PRs: **A** (this one) the server model and
+the Default/Custom selection in Manage Presets and New Session; **B** the Manage MCP Servers tab (Add Custom Server…,
+Edit, default-set toggle, Remove, Session Info list); **C** MCP marketplaces. Decisions are on #159 (2026-12-17).
+
+- **Managed servers** (`src/mcp/ManagedMcpServers.ts`): `globalState` key `sunbeam.managedMcpServers`, the
+  `sunbeam.mcpServers` entry shape plus `default`. `set` refuses invalid entries, the name `sunbeam` and secret-looking
+  literals (the #158 checks: `mapProblems`, `argsProblems`, `textProblems`); `setDefault`, `remove`, `onDidChange`.
+  Nothing adds them from the UI yet (PR B); tests use the store directly.
+- **Default set:** a `default` field on every entry (absent or `true` = in; anything else is warned about and counts
+  as in), so existing settings stay in. `parseMcpServers` carries it as `inDefault`; it is never sent to the agent.
+- **Precedence:** `layerManagedServers` puts managed over the user/workspace layering (`layerMcpServerSettings`), each
+  as a whole entry. `selectMcpServers` then keeps the default set or the Custom names; `null` entries are kept (they
+  still remove a `.mcp.json` server). Resolution order: `.mcp.json` < selection < harness entries, as before.
+- **Missing names:** a Custom name no server has is reported as skipped ("no MCP server of this name is configured")
+  through the existing once-per-harness-and-server warning, unless `.mcp.json` or the harness supplies it.
+- **Presets:** `mcpServers` on a preset: `"default"`/absent = Default, an array of names = Custom (trimmed, no
+  duplicates; anything else is warned about and means Default). Only presets have it, not `startOptions`.
+  `presetToRaw` writes it, so Manage Presets and Save as Start Option save it; `set_start_preset` keeps it (it keeps
+  every key it is not given).
+- **Sessions:** `startSession`/`createSession` take `mcpServers` (`McpSelection`: `'default'` or names); undefined
+  means the preset's list, else Default. A Custom list is stored as `startMcpServers`; Default stores nothing, and
+  every setup asks for the default set as it is then. Reconnect, fresh start (#152), reset (#178) and New Session from
+  This One pass the record's choice explicitly, so a Default session stays Default even if its preset is Custom now.
+- **UI:** one picker (`src/chat/webview/mcpServerPicker.ts`) for both webviews: Default / Custom radios, a checkbox
+  per server with its scope, transport and "not in the default set", names no server has at the end, and Reset.
+  Choosing Custom starts from the default set as it is now. Manage Presets: a new "MCP servers" section; Reset checks
+  the current default set. New Session: an "MCP servers" row after the preset's values; the model keeps an override
+  only when it differs from the preset's value (so Reset, which posts the preset's value, clears it). Both follow
+  `McpServerSettings.onDidChangeChoices` (settings or managed servers changed).
+- **#158 tools:** `list_mcp_servers` adds a read-only `managed` section and `inDefaultSet` per server;
+  `set_mcp_server` keeps `default: false` when it changes a server and notes a managed server of the same name in
+  the confirmation. Writing the managed scope from the tools is #279.
+- **Tests:** unit `mcpServers.test.ts` (default field, managed precedence, Default/Custom selection, resolution with
+  all layers, sessions storing and re-sending the selection over a reconnect with the mock agent),
+  `managedMcpServers.test.ts` (store, secret refusals, preset parsing, record parsing), `configMcp.test.ts` (managed
+  listing, default flag kept), `newSessionForm.test.ts` (preset value, override, Reset, preset change, Save as Start
+  Option, New Session from This One), `presetSettings.test.ts`; integration `presetManager.test.ts` (Custom list saved
+  as names, Reset to the current default set, managed server not in settings, New Session override stored on the
+  record while the preset stays).
+- **Not in PR A:** Manage MCP Servers tab and its entry points, scope choice on Add/Install (Managed by default),
+  Session Info's active server list, marketplaces, and the `AGENTS.md` / overview allowed-webview update (PR B).
+- **Review committee fixes (2026-12-17):** the managed store keeps only the parsed fields (no unchecked `env` on an
+  http entry), trims names, ignores `Object.prototype` keys and queues its writes; the picker choices are layered
+  exactly as session setup layers them; the picker updates checkboxes in place (focus stays) and Manage Presets
+  disables Reset while Default is chosen; the dirty check ignores list order; New Session compares its override with
+  the preset each time; start-option summaries name a Custom MCP list; `list_mcp_servers` gives harness servers no
+  default-set flag. The same diff base (stale local `main`) also covered merged browser and chat work, fixed here
+  too: screenshots anchor to their `screenshot_page` call, are dropped by a replay that lacks it and lose their data
+  in the transcript cache; failed opens close a stray tab only when it is certainly theirs (and only when the page
+  list was understood); more VS Code 1.151 failure texts are errors, and its remote-forwarding note (`Note: … was
+  rewritten to …`, found in the bundle after all) is not; an interrupted run keeps its deferred id, and Sunbeam's own
+  timeout (now 150 s, above the largest `timeoutMs`) no longer ends a run; uploads must be files; resolved-root
+  `file:` paths are accepted; pages closed with a dialog open are closed after dismissing it; plus the smaller
+  cleanups (thumbnail eviction, `mkdtemp` retry, closed
+  chat tabs, log URL shortening, token disposal, deferred-run ownership). The Markdown media tags, media preview
+  choice and media cache check were fixed on `main` by #278 meanwhile; its versions were kept.
+
+## #278 — Quota panel: hide unavailable pools ✅
+
+Branch: `feat/278-hide-unavailable-quota-pools`. Reported by the user ("unavailable · Disabled by your organization"
+in the Quota panel); decisions are recorded on #278.
+
+- `quotaPresentation.ts`: `shownPools` leaves out pools whose state is `unavailable` or unknown (the RFD maps unknown
+  states to unavailable; user decision: hide them too). `quotaPools` and the refresh after a reset
+  (`QuotaView.refreshAfterReset`) use only shown pools; the status bar tags (`meterTags`) only the meters shown, so
+  the first shown pool gets no prefix.
+- `quotaHarnessListed`: a harness is listed when it has a pool to show, or when every pool was left out and at least
+  one of them as unavailable (user decision); one whose pools were all left out for meters without a percent is still
+  skipped (#186). The panel
+  shows "No quota data." for a listed harness without pools (`RenderedQuota.harnesses[].empty`).
+- The mock `quota` scenario's "Extra usage" pool is now `available` (it was `_paused`, which is now hidden) and gains
+  an unavailable and an unknown-state pool that the integration test expects to be left out; a new
+  `quota-unavailable` scenario covers the "No quota data." harness.
+- `meterSeverity` still judges unavailable pools severe; it is no longer reached for them by the view.
+
+Review committee (Claude · Opus 5.5, Antigravity · Neon 4, Codex · Astra 6.3) over the branch since `a692dfad00ef`,
+which includes the merged #188, #189 and #260 work. Fixed:
+
+- `fileCards.ts` `editorChoice` (moved there from `fileActions.ts` so it is unit-tested): a file VS Code's media
+  previews take by name opens with `vscode.open`; other media opens in the audio or video preview by editor id when
+  its type plays there (`clip.m4a` typed `audio/mpeg`, `clip.mov` typed `video/mp4`); anything else, video included
+  (`.mov` typed `video/quicktime`), gets the "VS Code cannot play" message instead of a binary text editor.
+- `markdown.ts`: `audio`, `video`, `source` and `track` are forbidden in agent Markdown; `media-src data:` (#188) is
+  only for the file cards' players.
+- `audioType` / `videoType` return nothing for `text/*` types, and `sourceAudio` / `sourceVideo` for embedded text
+  without data; such text keeps its own name (no media extension added) and gets no Open in Default App.
+- `SessionStore`: session messages merge by message id, chunks and full messages alike. Sender and recipient that
+  arrive after the text fill in the existing entry, so #260 collapses one card instead of showing an expanded
+  "unknown session" card and an empty one. A full message with text replaces the entry's text.
+- `images.ts` `isMediaResource` matches the cards: the URI's last segment decoded (`visit%2Emp3`), the block's
+  `mimeType` when the resource has none, the type trimmed; such blobs leave the transcript cache too.
+- Quota status bar tags are built from the meters shown: a pool with only a balance, or without meters, placed first
+  no longer gives the first shown pool a prefix. `quotaHarnessListed`'s comment says what it does.
+- A secret file (`.env`, `id_rsa`) labelled as audio or an image is never flagged "Too large to show".
+- Not covered by a test: the Markdown media tags (no test hook reports rendered message HTML).
+
+## #265 — Browser tools: fixes from the #145 review committee ✅
+
+Branch: `fix/265-browser-review`. The #145 review committee's diff base was the stale local `main`, so it also
+reviewed the browser tools of #71 (PR #264); these are its findings, fixed here (user, 2026-12-16).
+
+- **Verified in VS Code 1.151's bundle (2026-12-16):** the Playwright tools (`click_element`, `drag_element`,
+  `hover_element`, `navigate_page`, `type_in_page`, `run_playwright_code`) answer `Result: <json>` (when there is
+  one), the error, the deferred note `[deferredResultId=<id>] The code has not finished executing yet. …` and the page
+  summary, each its own part, summary last. `open_browser_page` creates the tab, then waits for the page
+  (`waitForPageAndGetSummary`, 5 s) with no cleanup when that fails. `list_browser_pages` lines are
+  `- [id] Title (url) (resource-backed; navigation is limited to this resource) (active)`; a page the network filter
+  blocks shows no URL.
+- **Errors:** `errorOfParts` takes the tool; for the Playwright tools any part before the summary that is neither the
+  result nor the deferred note is the error, so failures that come with a summary are tool errors again.
+- **Deferred runs:** the id is read only from VS Code's exact note, in the part just before the summary (the result
+  and the summary come from the page); `addDeferred` refuses an id another session or page has.
+- **Logs:** `@browser` failures log the page URL's origin (`urlForLog`) and the error with URLs cut to their origin
+  and known secret shapes redacted (`errorForLog`, `redactSecrets`).
+- **Share Browser Page with Session:** offers only connected sessions with the Sunbeam MCP tools (`canUsePages`) and
+  checks the target again after the pick (also when the command gets a session id).
+- **`file:` URLs and uploads:** `realFileInRoots` resolves the path once, checks the resolved path against the
+  resolved roots and returns it; navigation opens that file URL (query and fragment kept) and uploads send those paths,
+  so a symlink changed after the check is not followed. Open and navigate check the target again after the user
+  answered and refuse it if it changed.
+- **Ownership:** `handle_dialog` checks the page owner again after its file checks, `run_playwright_code` after the
+  JavaScript prompt and its grants (also an Always Allow), right before invoking.
+- **Failed opens:** pages are listed before the open; when it fails, new pages at that URL that no session owns are
+  closed. A redirect that changed the URL is not caught (no way to tell the tab from another).
+- **Ports:** navigation hosts carry the effective port (`example.com:443`), so an allowed-hosts entry with the default
+  port matches and Always Allow no longer covers every port. Entries without a port still match any port; grants
+  saved before this change were saved without a port and keep that meaning.
+- **Page list:** the `(resource-backed; …)` note is parsed; pages are forgotten by the ids listed (`listedPageIds`),
+  so a line that does not parse no longer drops its page.
+- **Tests:** unit `browserMcp.test.ts` (multi-part errors, deferred notes the page made up, resource-backed lines,
+  ids of unparsed lines, ports, symlinks in and out of the roots, refused deferred takeover, log redaction, share
+  eligibility, a failed open closing only its tab, an owner change during the JavaScript prompt). The fake answers in
+  VS Code 1.151's formats.
+
+## #145 — Chat images: follow-ups from the #59 review ✅
+
+Branch: `fix/145-image-followups`. Decisions (user, 2026-12-16) recorded in #145.
+
+- **Opening an image (security):** inline images used to be written to a fixed `<tmpdir>/sunbeam-images/<hash>.<ext>`
+  with `writeFile`, which follows symlinks: on Linux another local user could pre-create the folder or plant
+  symlinks. `openImage` now goes through `writeChatImage` (`src/chat/fileCards.ts`), which uses `writeEmbedded` from
+  #187: an owner-only `mkdtemp` folder per window, removed on shutdown. Review: `writeEmbedded` now writes to an
+  exclusive (`wx`) temp name and renames it into place, so opening the same content twice at once never shows a
+  half-written file (before, the second `EEXIST` returned the path mid-write; this also covers #187 file actions).
+- **Paste with text and an image (decision: option b):** a clipboard with non-empty `text/plain` pastes the text
+  only (`clipboardHasText`). `text/html` alone does not count (review): the composer's textarea cannot insert it,
+  and a browser's Copy Image puts the image with HTML only, so that paste still attaches the image.
+  `Shift+Cmd+V` (macOS) / `Shift+Ctrl+V` attaches the clipboard's images instead (`isImagePasteKey`).
+- **The shortcut:** verified in VS Code 1.151's webview host (`pre/index.html`): on Electron it cancels every
+  Ctrl/Cmd(+Shift)+V keydown and dispatches a paste only for keys bound to Paste, so the shortcut fires no `paste`
+  event by itself. The composer sets a one-shot flag and runs `document.execCommand('paste')`, as the host does for
+  ordinary pastes; the `paste` handler then attaches `clipboardData.files` whatever text comes with them (a file
+  copied in Finder arrives as a file, which the async Clipboard API does not expose). With no image file there, or
+  when no `paste` event comes, it falls back to `navigator.clipboard.read()` for bitmaps (the webview iframe is
+  granted `clipboard-read`); with nothing found it shows "The clipboard holds no image." Review: a held key pastes
+  once (`e.repeat`), the keydown does not bubble on to VS Code's own shortcuts, and an agent without image support
+  shows "This agent does not accept images." without reading the clipboard. Test-mode `testKey` now sets only the
+  platform's modifier (Cmd on macOS, Ctrl elsewhere), like a real keyboard.
+- **Image-only prompt to an agent without image support:** `prompt` and `steer` send nothing when the text is empty
+  and every attachment was a skipped image (`nothingToSend`); the "not sent" notice says why, and `prompt` returns
+  stop reason `cancelled` without starting a turn. Decision (user, review): the prompt is not handed back to the
+  composer; its images could not be put back for this agent anyway, which only added a second notice.
+- **Tests:** unit `fileCards.test.ts` (private folder, owner-only, same image reused, invalid input refused,
+  concurrent writes complete with no temp files left), `images.test.ts` (text detection incl. HTML-only and blank
+  text, shortcut per platform), `sessionService.test.ts` (prompt and steer send nothing, one notice each, no draft);
+  integration `chatImages.test.ts` (text + image paste attaches nothing, HTML-only + image attaches; the shortcut on
+  an agent without image support shows the notice). `testPaste` takes clipboard data by MIME type.
+- **Not verified by eye:** `Shift+Cmd/Ctrl+V` with a real clipboard in a VS Code window (a screenshot, a file
+  copied in Finder): tests cannot put data on the system clipboard, so whether `execCommand('paste')` fires from the
+  composer and whether Electron grants `clipboard-read` without a prompt needs a manual check.
+
+## #71 — Browser access for agents through VS Code's integrated browser ✅
+
+Branch: `feat/71-browser`. Decision and requirements (user, 2026-12-16) recorded in #71: Option B, VS Code's own
+integrated browser through the built-in MCP server; the Playwright fallback is #261.
+
+- **Tools** (`src/mcp/browser/`): a `browser` group on the built-in `sunbeam` server with VS Code's tool names and
+  inputs but Sunbeam's own schemas (`browserTools.ts`), passed to VS Code through `VscodeBrowser` (`vscode.lm.invokeTool`;
+  text and image parts back as MCP text and image content). Attached only when `sunbeam.mcp.browser` is on, the
+  workspace is trusted and every VS Code tool is listed (checked at each setup and MCP request; a change is logged once).
+- **Pages** (`BrowserPages`, one registry for the window): a session acts only on pages it opened or the user shared
+  with it; another session's page id is a tool error. `open_browser_page` always passes `forceNew: true` and requires
+  a URL, so VS Code never reuses another session's page or asks the user to share one. `list_browser_pages` returns
+  only the session's pages and forgets the ones VS Code no longer lists (tab closed). When the session's agent process
+  ends, the pages it opened close (Playwright `page.close()` through `run_playwright_code`; VS Code then reports the
+  page as gone); shared pages stay open. Delegates whose process stops between turns (`delegation.lifetime: turn`) and
+  temporary sessions therefore lose their pages at the end of each turn; the next turn opens them again.
+- **Prompts** (`Prompter.choose`, modal): open and navigate (URL, back, forward) ask unless the host is allowed for
+  the session or in `sunbeam.browser.allowedHosts` (an entry without a port matches any port; Always Allow adds
+  `host:port`), or all sites are allowed (Allow All Sites for This Session, or `*` from Always Allow All Sites;
+  #269). Reload and navigation caused by clicks are not checked (user decision). `run_playwright_code` shows
+  all of the code with a warning that page code can reach beyond the page; longer code (over 3,000 characters) is a
+  tool error, and so is code naming `context`, `browser`, `goto`, `goBack`, `goForward`, `newPage`, `opener`,
+  `waitForEvent` or `expose*`, or using `eval`, `Function(` or string property names (a speed bump, not a sandbox:
+  Playwright's `page` reaches every page of the integrated browser). A `deferredResultId` continuation does not ask
+  again, but only ids the session's own run returned for that page are accepted. Cancel denies.
+- **Paths:** only http, https and `file:` URLs, files only inside the session's roots (symlinks resolved);
+  `handle_dialog` uploads only from the roots. In a remote window (`vscode.env.remoteName` set) `file:` URLs and
+  uploads are refused: Sunbeam checks the roots on the remote machine, the browser opens files on the local one.
+- **Session end:** the host marks the binding ended when the agent disconnects; a call still waiting then gets a
+  tool error, a page that finishes opening is closed, and a session or Always grant answered after the end is not
+  kept. Pages agents opened are also closed when the extension deactivates (window reload or close; best effort).
+- **VS Code's answers:** its browser tools report failures as ordinary results (the error flag does not reach
+  extensions), so a single text part starting with one of its known error texts (`Code execution failed:`, `No browser
+  page found`, …) becomes a tool error; a page is forgotten only when the error names the page the call was about.
+  Calls race their timeout: VS Code does not always end a cancelled call, so Sunbeam stops waiting, and a page that
+  opens after its call timed out is closed. `list_browser_pages` reads lines from the end (titles and URLs may hold
+  parentheses) and forgets pages only when the answer parsed or says there are none.
+- **Chat:** each screenshot is also shown in the transcript as an inline image card with a preview (`addSentFiles`
+  with an ACP `image` block, #187); no file is written. `@browser` screenshots go through the webview's image
+  preparation and the host's size and type checks, like dropped images. "Always Allow" host writes run one at a time.
+- **User side** (`browserCommands.ts`): `@browser` is the first entry of the composer's `@` QuickPick when the tools
+  work; it attaches the page's screenshot and a text block with title, URL and console errors (Playwright
+  `page.consoleMessages()`, newest 20 errors; VS Code's own "Recent events" are reported once and then dropped, so
+  they are not used). **Sunbeam: Share Browser Page with Session** gives one of the pages VS Code shares with agents
+  to a session (QuickPick of pages, then of connected sessions).
+- **Deviations found while building:**
+  - VS Code opens a second browser page as a **preview tab**, and the next opened editor replaces it, closing the
+    page under the session. Sunbeam pins every agent-opened page by opening `vscode-browser:/<pageId>` again with
+    `preview: false, preserveFocus: true`; the page becomes the visible tab of its group, the keyboard focus stays.
+  - `open_browser_page` without a URL (VS Code's share picker) works only from a Copilot chat request; from an
+    extension it answers at once that the user declined. So the share command lists the pages the user already
+    shared with VS Code's **Share with Agent** toolbar button (there is no command for it).
+  - `open_browser_page` sometimes never answered (2 of about 12 probe runs, both while the new window was in the
+    background); opens now give up after 60 s with an error asking to bring the window to the front. Other calls have a
+    120 s limit.
+- **Tests:** unit `browserMcp.test.ts` (parsing, host matching, URL checks, ownership, every prompt choice, deferred
+  code runs, uploads, host attachment rules, `@browser` text); integration `mcpBrowser.test.ts` against VS Code's real
+  integrated browser via the mock agent (`callSunbeamToolFromPrompt`; image results are echoed as `[image <mime>
+  <bytes>]`): open/read/screenshot/click/code with prompts, deny, cross-session refusal, Always Allow, `@browser`,
+  share, pages closing with the session, the setting off. The suite skips itself when VS Code has no browser tools.
+- **Not checked:** remote windows (SSH, WSL, containers; only the `file:`/upload refusal is unit-tested), VS Code's
+  agent network filter settings, and how real agents (Claude Agent, Codex, Antigravity) present the image results;
+  see #9 for the manual run.
+- **Review (2026-12-16):** a three-reviewer committee (Claude Agent, Antigravity, Codex) found 16 issues; all are
+  fixed as described above. #262 (screenshot file cleanup) is moot because screenshots are no longer files.
+
+## #133 — Prompt Library: small follow-ups from the #131 review ✅
+
+Branch: `fix/133-prompt-library-followups`. Requirements recorded in #133.
+
+- **IME:** Enter (and Cmd/Ctrl+S) in the editor's Name or Description field is ignored while `isComposing`, as in
+  the chat composer. Test seam `testKey` dispatches a synthetic `keydown` with `isComposing`.
+- **Hidden user prompt (user decision: allow after a confirmation):** saving a user-level prompt whose name
+  matches an active repository prompt (case-insensitively) asks in a modal (`Prompter.confirm`); cancelling keeps
+  the editor open and saves nothing. Asked only for a new clash (a new prompt or a rename), not when re-saving a
+  prompt that already had the name; ignored repository prompts do not count (`repositoryReplacement` in
+  `libraryModel.ts`). A second Save while asking is ignored; closing the editor while asking saves nothing.
+- **Folder removal:** a second watcher on `{.sunbeam,.sunbeam/prompts}` (create/delete) reloads the library when
+  the whole folder goes or comes back.
+- **Tests:** unit `repositoryReplacement`; integration: composing Enter does not save, plain Enter does; the
+  confirmation (declined, accepted, not asked on re-save); `fs.rm` of `.sunbeam/prompts` brings the built-in back.
+  Both integration tests were checked to fail without their fix.
+- **Review Branch Committee findings (Claude, Antigravity, Codex):** the folder watcher also reloads on change events
+  (a quick delete and re-create can arrive as one); Save ignores a second Save while it asks or writes, checks the
+  name again after the confirmation, and clears the earlier error line; renaming a required built-in to a repository
+  prompt's name in an untrusted workspace asks nothing (the repository prompt is the one ignored there;
+  `EffectiveLibrary.trusted`); both integration tests clean up in `finally`. Test seam: `ScriptedPrompter.confirmWith`.
+
+## #243 — `send_file`: safe inline preview for HTML files ✅
+
+Branch: `feat/243-html-preview`. Decisions (user, recorded in #243 on 2026-12-15): a sanitized static render (not a
+sandboxed iframe, not card only); relative local images inlined when inside the roots and within the limit, counted
+against the preview budget; capped like Markdown with "Show more". SVG previews and clickable links were not chosen:
+SVG keeps only the card and links are inert text.
+
+- **Host (`src/chat/fileCards.ts`):** `previewKind` returns `html` for `.html`/`.htm` and `text/html` (secret names
+  still win); the text is read, cut and budgeted like a text preview. `htmlImageSources` finds `<img src>` values
+  that are relative (no scheme, not `/` or `//`), decoding character references as the browser does;
+  `localHtmlImages` resolves them next to the HTML file (query and fragment dropped, percent-decoded), keeps image
+  types inside the roots within the limit, and maps `src` → thumbnail key (`FileCardView.htmlImages`), taking each
+  image's base64 size from the preview budget; at most 16 (`HTML_PREVIEW_MAX_IMAGES`). `chatImageKeys` sends their
+  data with the card's. Embedded HTML is previewed without images.
+- **Webview (`src/chat/webview/htmlPreview.ts`, `render.ts`, `chat.css`):** DOMPurify with `WHOLE_DOCUMENT` and
+  `RETURN_DOM` gives an inert document; `<style>` text is collected, URL and `style` attributes are removed there,
+  then the body is imported into a shadow root and `<img>` gets the `data:` URI of its mapped image (else
+  `data-missing`). Styles go through the CSSOM (`adoptedStyleSheets`, `style.cssText`), which the CSP allows, unlike
+  inline `<style>`/`style=`; URL-valued declarations other than `data:` and `@font-face` rules are dropped after
+  parsing (the CSSOM serializes CSS escapes away). The host element has `contain: paint`, so fixed or absolutely
+  positioned page content stays inside the preview.
+- **Implementation choices:** the preview is painted light (white, black text) unless the page sets its own colors,
+  as a browser shows an unstyled page; `html`/`:root` selectors map to a `.html-doc` wrapper and `body` to the
+  `.html-body` one. The chat CSP is unchanged. The cap uses the Markdown heuristic (20 lines or
+  2,000 characters of source), not the rendered height. Parsing into the inert document reports inline-style CSP
+  violations as the Markdown/Mermaid path already does (nothing there is applied).
+- **Security review fixes (subagent review before the PR):** page rules aimed at the shadow host (`:host`,
+  `::slotted`, `::part`) are dropped and the clipping (`position: relative; overflow: hidden; contain: paint`) is set
+  on `.html-preview` from the chat's CSS: before, `html { contain: none !important; position: fixed !important }`
+  overrode the host (inner `!important` beats outer rules), confirmed in the webview. URL filtering no longer parses
+  `url(…)` lists with a regex: a value with `url(`, `image(`, `image-set(` or `src(` is kept only when it is exactly
+  one quoted `data:` URL; custom properties with a backslash or `url`/`image`/`src` are dropped (their text is kept
+  as written and `var()` could make a URL of it); every rule with declarations is filtered, including CSS nesting's
+  nested declarations and keyframes. SVG attributes with a non-local `url(…)` are removed. The image map is looked
+  up with `Object.hasOwn`. The chat's CSP blocked every load the reviewer built, so the URL issues were defense in
+  depth only.
+- **Branch review fixes:** `@scope` rules are dropped at any depth: `@scope (:host)` and a prelude-less `@scope` in
+  a shadow root match the host with `:scope`, so their `!important` declarations undid the clipping again (confirmed
+  in headless Chrome and by the integration test with the fix disabled). The host's image scan skips comments and
+  the content of `<template>`, `<script>`, `<noscript>`, `<style>`, `<textarea>` and `<title>`, so hidden `<img>`
+  tags no longer take budget or the 16-image cap. SVG and other attributes are kept only when every `url(` in them
+  is a local `#` reference; a value with a backslash and a parenthesis (a possible CSS escape) is dropped unless it
+  is `alt`, `title` or `aria-*`. A reported trim mismatch between host and webview `src` keys was not real:
+  DOMPurify trims attribute values, so the host's trimmed keys already matched; the webview now trims too, so
+  the match no longer depends on DOMPurify's behavior, and the test covers a padded `src`.
+- **Review committee fixes (Claude, Codex and Antigravity reviewers):**
+  - Image reads are bounded. An image takes one of the 16 places while its size is unknown, or once its base64
+    size fits the budget, which is taken before its thumbnail is read. At most 64 paths are looked at per preview
+    (`HTML_PREVIEW_MAX_LOOKUPS`), missing ones included. Before, a cold cache read every image of the page, and over
+    2,000 references cleared the stat cache on every render, which rendered again, endlessly.
+  - An image that does not fit takes nothing (`PreviewBudget.tryTake`, not sticky), so one large screenshot no
+    longer hides later previews in the item or older ones in the chat.
+  - The host's `<img>` scan reads tags whole (quoted values may hold `>`, `<!--` or `src=`), takes the first `src`
+    as the browser does, and hidden elements need a real tag end, so `<style-guide>` hides nothing.
+  - The page sheet keeps an allowlist of rule types: style, grouping but `@scope`, `@layer` statements, keyframes
+    and nested declarations. `@property` and any other rule go. The `@property` attack (an `initial-value` URL used
+    through `var()`) loaded nothing in this Chrome even with the filter off; a typed `syntax: "<image>"` cannot get
+    through anyway, because DOMPurify drops a `<style>` whose text holds `<`. So this one is defense in depth.
+  - A shorthand with `var()` is not split by the CSSOM (its longhands read as empty), so `background: var(--a)
+    url(…)` got past the URL filter. When a block still has a URL or image function after filtering, its empty-valued
+    longhands go too. Confirmed: the integration test fails with this off.
+  - SVG and other attributes with `image-set(`, `image(` or `src(` go, like a non-local `url(`; `alt`, `title` and
+    `aria-*` are exempt first.
+  - `<style>` elements with a non-CSS `type`, or a `media` that does not match the screen (`matchMedia`), do not
+    apply. `.html-doc` is `display: flow-root`, so the body's margin no longer leaves unpainted strips.
+  - Prompt suggestions (#88 code, in this branch's diff): at most the agent's first 6 (`PROMPT_SUGGESTIONS_MAX`),
+    in rows at most 25vh high that scroll.
+- **Tests:** unit (`test/unit/fileCards.test.ts`: preview kinds, `<img>` source extraction, the image map inside and
+  outside the roots, over the limit, the budget and the cap, embedded HTML); integration
+  (`test/integration/chatFiles.test.ts`: a page with scripts, handlers, remote CSS/images/fonts, a form, an iframe,
+  `<meta refresh>`, fixed positioning, host-aimed `!important` rules and the reviewer's URL bypasses previews with its
+  text, its `body` color, its local image, the host's clipping intact, no URL or script left and no blocked load; the
+  clipping check was confirmed to fail with the host-rule filter disabled).
+- **Not done:** a manual F5 look at real-world pages in light and dark themes.
+
+## #246 — VSIX missing `dist/presetManager.css` ✅
+
+Branch: `fix/package-preset-css`. Installed builds showed Manage Presets (#237, #240) without any styles:
+`.vscodeignore` is an allowlist and never listed `dist/presetManager.css`. `scripts/package-check.mjs` allowlisted it
+but only rejected extra files. Now the file is packaged, and the check fails for any built `dist/*.js` or
+`dist/*.css` that the VSIX leaves out (checked by removing the line: it names the file). `dist/presetManager.js` got
+a 128 KB size budget. Tests run from `dist/` in the repository, so they never saw the gap.
+
+## #240 — Manage Presets: master-detail redesign ✅
+
+Branch: `manage-presets-redesign`. The #237 panel was a long page of rows with inline forms; it is now a list beside an
+editor, following an approved mock-up. Decisions by the user on 2026-12-15, recorded on #240: switching away from
+unsaved changes asks Save / Discard / Cancel; Start Session opens New Session filled in (never starts a session
+directly); drag and drop to reorder presets is in scope (keyboard navigation beyond Tab and Duplicate are not);
+narrow panels show the list or the editor with a Back button. The default preset only fills in New Session; Sunbeam
+starting sessions with it is future work.
+
+- **Host:** `PresetManager` sends rows in `startPresets` order with a `subtitle` (`presetSubtitle` in
+  `presetsPresentation.ts`, replacing `groupByModel`) and `movable`, the pickers' `choices`, `defaultRef`, `reviews`,
+  each harness's `harnessDefaultLabel`, and stale notes with a `clear` action. New messages: `move`
+  (`withUserPresetMoved` in `presetSettings.ts`), `startSession` (`SessionsPanel.newSessionWithPreset`;
+  `FormPrefill.folder` is now optional), `leave` (the Save / Discard / Cancel modal through the `Prompter`), and
+  `saved` carries the id. `fields` replies list the config ids the preset sets (`setByPreset`).
+- **Webview:** rewritten (`presetManager.ts`, own `presetManager.css`; no longer uses `harnessManager.css`). The editor
+  keeps its DOM across state updates and is rebuilt only for another selection or when the preset changed and has no
+  unsaved changes. Save sends the version the editor was built from (a newer one from the state would have let a save
+  overwrite a change made elsewhere; caught by the integration test).
+- **Own decisions:** only user presets that are not copies of built-in ones can be dragged, and only within their
+  harness (New Session lists built-in presets first, then the user's own in their order). Designation checkboxes apply
+  at once and are not part of Save. Delete is an icon button in the editor header instead of an overflow menu
+  (Duplicate is out of scope, so the menu would hold one item). The harness's "harness defaults only" choice moved from
+  a list row to the pickers ("Harness defaults" in the default, review and harness-default dropdowns). A conflict
+  refusal now says to use Revert.
+- **Review fixes:** a drop on the lower half of the row right above a preset no longer swaps them (`moveTarget` in
+  `src/chat/webview/presetOrder.ts` works on the harness's full order and returns null for "stays where it is"); no
+  dragging while a filter is active; Start Session asks before replacing an open New Session form, and is off for a
+  disabled harness; designations of a disabled harness are refused by the host (`checkedRef(…, true)`) and their
+  checkboxes can only clear; a new preset stays selected when a state sent before its save arrives
+  (`awaitingSaved`); unsaved changes are reported to the host as a draft (`draft` / `restoreDraft`) and restored
+  when the panel opens again in the same window (a webview cannot veto closing); each harness is a `group` with a
+  `listbox` of only its presets.
+- **Third review round:** the editor is a `fieldset` disabled while a save is in flight (no edit the save would
+  drop); drafts are sent on every change, not debounced (a panel closed right after typing, Save or Revert leaves the
+  host up to date); Start Session checks the effective registry (a workspace list that lacks the preset is refused,
+  one that differs is confirmed); a preset deleted elsewhere with unsaved changes becomes a new preset in the editor
+  (Save or Discard), a removed harness keeps the editor to discard, and a restored draft of a deleted preset comes
+  back as a new one. The host tells the panel when the user confirmed a Delete (`deleting`), so only that removal
+  drops the edits. The banners and designations scroll in a box of at most 40% of the height; the new preset's row
+  opens its editor again (narrow layout).
+- **Tests:** unit `managePresets.test.ts` (subtitle, reorder, drop position); integration `presetManager.test.ts`
+  (13 tests: list, filter, add, edit, unsaved-changes prompt, drag and drop, designations from the editor and the top
+  pickers, Start Session and its replace confirmation, the workspace harness list, disabled harness, restored and
+  immediate drafts, delete, conflicts and review fixes, a preset deleted elsewhere).
+- **Not done:** the manual F5 check in the Extension Development Host (also outstanding for #237); the narrow layout is
+  checked only in a headless browser screenshot.
+
+## #241 — `send_file`: image previews and content inline in the chat ✅
+
+Branch: `feat/241-send-file-previews`. Decisions (user, recorded in #241 on 2026-12-15): `send_file` cards only (not
+`resource_link` / `resource` blocks in messages and tool calls); a fixed maximum height, no setting; several files
+stacked; expanded and capped by default, "Show more" not kept across a reload; text previews show ~20 lines; PDF and
+HTML are follow-ups #242 and #243.
+
+- **Host (`src/chat/fileCards.ts`):** `FileCardContext.preview` (set by `chatPresentation` for `files` items only).
+  `previewKind` picks `image`, `markdown` or `text` (code extensions, `.txt`/`.log`/`.csv`/…, `text/*`, JSON). For
+  text, `FileFacts.text` reads the file like a thumbnail: only after a stat, inside the roots with symlinks resolved
+  (`isAllowedPath`), within the inline limit; cached by path, mtime, limit and roots (16 entries, the ones rendered in
+  the last 10 s are kept). On a `send_file` card a text file over the limit is flagged "Too large to show" (#211
+  extended to what such a card shows inline).
+- **Webview (`render.ts`, `chat.css`):** `filePreview` renders Markdown or highlighted code with a Show more toggle
+  kept in `ctx.open`; images get `file-preview-image` (max 400 px high). The rendered-state test hook reports
+  `preview`, `previewText` and `previewMore` per card.
+- **Implementation choices:** the host reads at most 256 KB of a text file (`PREVIEW_TEXT_MAX_BYTES`), not the whole
+  inline limit (5 MB), because chat items are stringified on every render; a longer file says "Only the start of the
+  file is shown". Binary text files (a NUL byte) and a leading BOM are dropped. HTML and SVG were not previewed even as
+  source (HTML is now #243). Images are not scaled up past their size. Markdown is capped by a line or length
+  heuristic (20 lines or 2,000 characters), not by measuring the rendered height.
+- **Review fixes:** preview text is budgeted before it is read (`PreviewBudget`): one `send_file` item carries at
+  most 512 KB (`PREVIEW_ITEM_MAX_CHARS`) and one chat at most 1 MB (`PREVIEW_CHAT_MAX_CHARS`), newest items first,
+  by file size; cards past that get `previewOmitted` and a "Not previewed" note and are never read, since chat items
+  are serialized on every update. Collapsed text previews are also cut at 4,000 characters, so a one-line minified
+  file gets Show more. Secret-bearing files (`.env`, `*.env`, `.envrc`, `.npmrc`, `.pypirc`, `.netrc`, `.pgpass`,
+  `credentials*`, `id_rsa`-style keys, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`) are never
+  previewed, by the card's name and by the name a symlink resolves to; the resolved path is the one opened. The text
+  cache key includes the size (a file replaced with its modification time kept is read again) and the cache is
+  bounded: above 16 entries those not rendered in 10 s go, above 8 MB of text any go, and one evicted while in use
+  is not re-rendered when read again (no re-render loop). Reads loop until the buffer is full or the file ends. A
+  file that grew after its stat is read only up to the stat size and marked truncated. A truncated preview's copy
+  button is titled "Copy shown text (the start of the file)". The new unit tests use platform paths.
+- **Tests:** unit (`test/unit/fileCards.test.ts`: types, outside/over the limit/missing/unknown read nothing, scope to
+  `send_file`, the cache on real files with truncation, binary and a symlink out of the roots); integration
+  (`test/integration/chatFiles.test.ts`: a mock agent's `send_file` with a PNG, a Markdown and a TypeScript file shows
+  all three previews without a click, and Show more shows the rest).
+
+## #237 — Manage Presets: edit start presets, choose default and review presets ✅
+
+Branch: `manage-presets`. Decisions by the user on 2026-12-15, recorded on #237: a webview editor tab (like Manage
+Harnesses); both a global default (harness + preset) and a default preset per harness; review presets change Run
+With… only (listed first, a single one used without asking), the Review button keeps reviewing in the session;
+designations in new user settings (a map for the per-harness defaults); Save as Start Option stays; everything but
+raw `_meta` is editable; settings are read-only until the harness probe has a result.
+
+- **Pure logic:** `src/harness/presetDesignations.ts` (parse the three settings, `initialChoice`,
+  `harnessDefaultPreset`, `reviewTargets`, `afterPresetRemoved`, the `with…` updates), `withoutUserPreset` in
+  `presetSettings.ts`, `groupByModel` in `src/views/presetsPresentation.ts`. Reading and writing the settings:
+  `src/harness/designationStore.ts`.
+- **Panel:** `src/views/PresetManager.ts`, webview `src/chat/webview/presetManager.ts` (+ protocol, CSS; reuses
+  `harnessManager.css`), bundle `dist/presetManager.js`. Settings fields come from `settingsFields` (#212), requested
+  from the host as the model changes. Saves and deletes re-read the user list inside `serializedSettingsWrite`.
+  `presetSecrets` moved from `configTools.ts` to `configSecrets.ts` so the panel and `set_start_preset` share it.
+- **Using them:** `NewSessionFormModel.init` (the default's harness and preset, else the most recent harness with its
+  default preset; a prefill keeps its own preset) and `change('harness')` (its default preset);
+  `TemporaryRuns.pickTarget(…, { review: true })` with `runTargetItems(…, preferred)`.
+- **Own decisions:**
+  - Settings are `scope: application`, so a workspace cannot override them and the user's values are the only ones.
+  - Presets without a model are grouped under "Agent's default model", first. Without a probe the `model` config id
+    is used for grouping (the raw value as the label).
+  - Saved config options follow New Session's start rule (values that differ from the agent's own, plus those the
+    preset set), minus values equal to the harness defaults it did not set; nothing else is pinned, so editing a
+    name does not freeze the agent's current defaults into the preset. Save as Start Option still pins (#222).
+  - A harness without a user entry (custom or registry harness defined only in workspace settings) is read-only, as
+    in Save as Start Option; built-ins get an entry. Writing while a workspace list shadows the user list is allowed,
+    with the Manage Harnesses banner.
+  - The global default's preset missing → that harness's default preset → harness defaults; its harness missing or
+    disabled → no default (most recent harness). Stale designations are shown as warnings in the panel and left in
+    the settings (the harness may come back); deleting a preset in the panel clears its designations.
+  - Disabled harnesses are listed (dimmed) so their presets can still be edited, but cannot load settings.
+  - No built-in presets exist today; one would show **Customize** (saves a user copy with its id) and no Delete.
+- **Review fixes (PR #238):** an edit keeps the preset's own Remote Control command (`/remote-control laptop`, its
+  re-run choice) and adds a bare one only when it had none; Save sends a setting whose fields reply has not come back
+  yet; the defaults row's harness-default mark comes from the host, so a stale `harnessDefaultPresets` entry can be
+  cleared; Delete refuses when the preset changed while the confirmation was open; a fields request without a probe
+  result is answered with a note (the config options are kept).
+- **Second review round:** startup commands are multi-line text fields (multi-line prompts keep their line breaks);
+  the Remote Control command is listed in its place (locked to the checkbox), so a save keeps the order; Save sends
+  the row's `version` (the user entry as JSON) and the host refuses when the preset changed since the form opened;
+  Save is disabled until the host answers; a starred "Harness defaults only" row opens New Session with the
+  defaults, not the harness's default preset; a `preset` given but not a non-blank string makes a designation
+  invalid (warned, skipped).
+- **Tests:** unit `managePresets.test.ts` (grouping, remove, designations and fallbacks), `newSessionForm.test.ts`
+  (the default and harness default presets selected on open, fallbacks, prefill), `temporarySessions.test.ts`
+  (review presets first); integration `presetManager.test.ts` (menu entry, add with probed settings, edit keeping
+  `_meta` and unknown keys, secret refusal, designations in the settings, New Session and Run With…, delete with
+  confirmation clearing the designations).
+
+## #236 — Delegate sessions archive with their caller ✅
+
+Branch: `fix/236-delegate-archive`. Found as a stuck "Review #182 worktree changes" row: a delegate whose caller had
+been archived showed at the root (its caller's row was hidden), and delegate rows had no Archive or Delete, so it
+could not be removed. Decisions (user, recorded on #236):
+
+- **Cascade** (`DelegateSessions.onRecord`, on `SessionStore.onDidChangeRecord`): a caller going from unarchived to
+  archived archives its unarchived delegates with `delegate.archivedWithCaller: true` (record only; the caller is
+  closed, so `checkCallers` ends their processes as before). Unarchiving the caller restores only those. It watches
+  the record rather than `SessionService.setArchived`, so the panel, the `archive_session` tool, "new session from
+  this one" and Archive All Idle are all covered.
+- **The user's own choice wins:** a delegate unarchived while its caller stays archived gets
+  `archivedWithCaller: false` (a window load leaves it shown); one archived on its own stays archived when the caller
+  comes back.
+- **Load** (`DelegateSessions.restored()`, called after `SessionService.restore()`): delegates of archived callers
+  without a mark are archived (this also fixes rows already stuck), and from then on a delegate whose caller is
+  missing is forgotten. Before, only a caller seen in the same window lifetime took its delegates along
+  (`seenCallers`, kept for the restore itself, where a delegate can arrive before its caller).
+- **Panel:** `delegateContextValue` adds `archived`/`unarchived` and `deletable`; menus for Archive, Unarchive and
+  Delete on delegate rows. An archived delegate shows under its caller only with the archived toggle on. No Rename.
+- **MCP tools:** unchanged; `list_sessions` and `archive_session` still exclude delegates.
+- Tests: `delegateSessions.test.ts` (row tokens; cascade and restore; the user's unarchive kept across a load;
+  archive and forget on load).
+- Review fixes:
+  - **Worktree owners are kept:** a delegate whose caller is gone but which owns a worktree Sunbeam created
+    (`createdWorktree`) is closed and archived instead of forgotten, in the window and on load. `forget` would drop
+    the only proof of ownership, and Worktree Cleanup lists only recorded owners. Once its worktree is cleaned up
+    (`createdWorktree` cleared), it is forgotten like any orphan.
+  - **Archiving ends the turn:** a delegate that becomes archived while its turn runs (also while it still
+    reconnects, not connected yet) has the turn ended as cancelled (`DelegateSessions.onRecord` → `end`), so it
+    cannot run on out of sight. The panel's Archive also asks for confirmation when the delegate's turn is
+    `running`, not only when the session reports running.
+  - Tests: unit (orphan worktree owner archived, then forgotten after cleanup; archive while reconnecting cancels the
+    turn before its prompt) and integration (`delegateSessions.test.ts`: an archived delegate shows under its caller
+    only with the archived toggle on).
+- Second review:
+  - **`continue` refuses an archived delegate** (`DelegateSessions.continue` throws, so the tool answers with an
+    error): the user archived it, and a resumed turn would run hidden. The caller can start a new delegate instead.
+  - **A kept orphan can be unarchived:** unarchiving a delegate whose caller is gone (like one whose caller is
+    archived) sets `archivedWithCaller: false`, and the caller checks no longer archive it again.
+  - Tests: unit (`continue` on an archived delegate resumes nothing; an unarchived worktree owner stays shown through
+    caller checks and a load).
+- Third review:
+  - **Delete Session with Remove Worktree** (all sessions, now reachable from delegate rows): accepting the removal
+    closed the connection first, so `SessionService.delete` then failed and the session stayed while its worktree was
+    gone. `WorktreeCleanup.deleteSession` asks first, lets the agent delete the session, then removes the worktree
+    from the record kept from before (a failed delete leaves the worktree alone). Spec 07 §2 updated.
+  - **Late launch:** a delegate whose `session/new` finishes after its caller was archived (so the cascade could not
+    see it) is archived with `archivedWithCaller: true` and closed; `start` rejects with "was archived". A caller
+    archived without having been connected is now caught too.
+  - **Fresh start (#152):** `startFresh` copies group, archive state, titles and the delegate info from the record
+    as it is after the new session was created, not from before, so archiving during the reconnect is kept.
+  - Tests: unit (caller archived during launch; archive during a fresh start) and integration (`phase7.test.ts`:
+    Delete Session with Remove Worktree deletes the session and removes the worktree).
+
+## #170 — Flaky Git integration test: upstream commit from stale Git extension state ✅
+
+Branch: `fix/170-upstream-from-git`. Follow-up to #109: after `git push` the test still saw the tracked `x.txt`. The
+merge-base itself was computed by git, but its cache key took the upstream commit and ahead/behind from the Git
+extension's `HEAD.upstream`. That state is refreshed only while the window has focus, and a push changes neither HEAD
+nor index, so nothing dropped the cached pre-push merge-base. Both parts of the fix (user decision):
+
+- The upstream name and commit come from git (`git rev-parse @{upstream} --abbrev-ref @{upstream}`, parsed by
+  `parseUpstream` in `src/git/mergeBase.ts`) and key the merge-base cache. Read only while the session works directly
+  on its base branch, the one case where the upstream is used (`resolveMergeBase` step 1); other sessions start no
+  extra git process and leave the upstream out of the key. Exit code 128 (no upstream, a gone upstream, a detached
+  HEAD) → no upstream, as before (the merge-base falls back to HEAD). Any other failure (timeout, git not starting)
+  falls back to the Git extension's state, which is also used when git cannot run.
+- Every opened repository also watches `refs/{heads,remotes}/**` (recursive below `refs/` only, so object writes
+  are not reported) and `packed-refs` (non-recursive) in its common git dir (`commondir` of a linked worktree, via
+  `commonDirOf`). A change fires `GitService.onDidChangeRefs` with the repository root, drops the repository's
+  cached merge-bases and sends branch/change events to its sessions directly, so open views refresh after a push or
+  fetch in a background window. `refs/heads` is included so a local upstream (user decision) is covered; a commit in
+  any worktree of the repository therefore causes one debounced refresh.
+
+The integration test now checks the empty list right after the push, without polling. It then checks the ref
+watcher through `onDidChangeRefs`, which only that watcher fires: once for the push, and once for a ref-only change
+(`git update-ref` of the remote-tracking ref, after the push's events have settled).
+The extra `git rev-parse` makes the `/review-commit` question open a little later, which exposed a race in the #223
+review test (#229): it waited for "any commit question so far" (already true from its first half), so `cancel()`
+could run before the second question existed. It now waits for a new question, as the later step already did.
+
+- **Gate (2026-12-14):** the Git suite passed 10 consecutive runs alone (`MOCHA_GREP="Git integration"`, window in
+  the background); the Code review suite passed 3 runs after the #229 fix; `npm run check:full` passed (736 unit, 220
+  integration, packaging gate and VSIX smoke).
+- **Review fixes (2026-12-14):** upstream read only on the base branch, narrower ref watchers, exit-128 handling,
+  ref-only test via `onDidChangeRefs`. Afterwards the Git suite again passed 10 consecutive runs, the Code review
+  suite 3 runs, and `npm run check:full` passed (736 unit, 220 integration, packaging gate and VSIX smoke).
+
+## #209 — File cards: no automatic stat of agent-supplied paths ✅
+
+Branch: `fix/209-no-auto-stat-outside`. Decision (user, recorded in #209 on 2026-12-14): files outside the session's
+folders are checked only after the user acts on the card.
+
+- **Network locations (`src/chat/fileCards.ts`):** `localPath` refuses `file:` URIs whose host is not empty or
+  `localhost`, and paths starting with two slashes or backslashes (UNC, `\\?\…`, `\\.\…`, `//host/…`), also
+  after `fileURLToPath`. Their cards are `link` cards (Copy URI only). An `image` block without data that names any
+  file reference goes the same way, so a host-named image is a link, not an embedded placeholder.
+- **Outside the folders:** `fileCard` asks `FileFacts.stat` only for paths inside the roots or ones the user acted on
+  (`FileFacts.checked`). `FileFactsCache.markChecked` records the path (bounded like the stat cache) and re-renders;
+  `ChatPanel` calls it through the new `FileActionHost.checked` once an action goes ahead.
+- **Actions (`src/chat/fileActions.ts`):** a path outside the roots by its text alone asks the once-per-card
+  question before `fs.stat`; the symlink check (`isAllowedPath`, which resolves the path) runs only for paths inside
+  the roots. Save As of an outside file still does not ask, but marks the path checked.
+- **Small decisions (Claude):**
+  - "Acted on" is per path and window, not per card: another card for the same file shows its size once the user
+    opened one.
+  - Copy Path is not "acting on" the file: it touches nothing.
+  - Paths inside the roots are stat-ed as before, also when a symlink there leads elsewhere; the agent can reach
+    such a target itself, and opening re-checks with symlinks resolved.
+  - Tool-call title links (#24) already filter candidates to the roots before checking; unchanged.
+- **Review fixes (same PR):**
+  - `localPath` normalizes absolute paths (and converted `file:` URIs), and that path is the card's: the roots check
+    normalized, but the file system walked a raw `/net/host/../../repo/x` through the network mount first.
+  - Tests build local paths and `file:` URIs per platform (`path.resolve`, `pathToFileURL`); the mock agent has a
+    `${cwdUri}` variable (the folder as a `file:` URI), used by the `files-v1` scenario instead of
+    `file://${cwd}`, which is not a valid URI on Windows.
+- **Tests:** unit `fileCards.test.ts` (URI and path classification incl. UNC, `file://host`, `file:////host`,
+  `\\?\UNC`, a host-named image; no stat outside until marked; the cache's `markChecked`). Integration
+  `chatFiles.test.ts`: the `files-v1` scenario adds `file://files-host.invalid/share/remote.png` (a Copy-only link)
+  and an outside `away.txt` that does not exist, shown without Missing until the user opens it.
+
+## #211 — File cards: "Too large to show" only for inline content ✅
+
+Branch: `fix/211-too-large-flag`. `fileCard` sets `tooLarge` only when the limit withholds something the card would
+show: for a local file, an image (by MIME type or extension) inside the session's folders that is not missing; for
+embedded content, image data, or text that is not an image. A 10 MB PDF, zip or non-image blob is no longer flagged.
+Implementation choices: a large image outside the folders or missing is not flagged either (it would get no thumbnail
+anyway, and its own flag says why); while the stat is pending, the block's declared size still decides. Unit test in
+`test/unit/fileCards.test.ts`.
+
+## #223 — Prompt Library: slash-command prompts and fallback ✅
+
+Branch: `feature/223-slash-command-prompts`. Decisions (user, recorded in #223 on 2026-12-14): rename built-in ids
+to the command names and match by id or name slug; the fallback setting on by default; a `{{parameters}}` variable
+(not `{{input}}`, which marks a transform and would hide the prompt from `//`), appended when unused; the issue's
+candidate list of new prompts, all optional.
+
+- **Ids (`src/prompts/builtins.ts`):** `review-uncommitted` → `review` (Codex `/review`); the other review ids
+  already matched. `RENAMED_BUILTIN_IDS` maps old ids: `parseUserLibrary` reads them as the new ones, and
+  `storedUserLibrary` writes the old ones back, so extension state keeps `review-uncommitted`. Display names are
+  unchanged, so the view, its search and the Review actions (`REVIEW_PROMPT_IDS`) behave as before.
+- **New built-ins (optional):** `code-review`, `ultrareview`, `security-review` (review turns: `{{findings}}`),
+  `simplify`, `verify`, `debug`, `init` (writes `AGENTS.md`; a `claude-agent` override writes `CLAUDE.md`), `recap`
+  (`{{transcript}}`), `deep-research`, `grill-me`, `learn`. Checked against the probe data in #223 (Claude Agent
+  0.117.1, codex-acp 2.14.1, agy 1.5.29); no new probes were run for this change.
+- **Fallback (`src/prompts/slashFallback.ts`, pure):** `parseSlashCommand` (names of word characters, `.`, `:`, `-`,
+  so paths and `//` are not commands), `commandSlug` / `nameSlug`, `fallbackPrompt` (skips advertised commands,
+  ignoring case, and transforms; built-in id first, then a name slug: repository, user, built-in) and
+  `withParameters`. `ChatPanel.submit` (composer Send and Steer, prompt editor Send) asks `slashFallback` in
+  `extension.ts`, which reads `sunbeam.prompts.slashCommandFallback` and resolves the prompt with `PromptRunner`
+  (`parameters` in `PromptUseContext`). A cancelled question (commit pick, file dialog) sends nothing and puts the
+  command back into an empty composer. The fallback is logged at info level.
+- **Small decisions (Claude):**
+  - An empty `{{parameters}}` collapses the run of blank lines it leaves, so `//Debug` reads cleanly.
+  - Only the chat panel path uses the fallback; MCP `continue` / delegation prompts and startup commands are sent as
+    given (they target the agent, not the user's typing).
+  - Until the agent's first `available_commands_update` arrives, no command counts as advertised, so a command typed
+    in that window may get the library prompt even where the agent would run it.
+  - Settings Sync with an older Sunbeam: the renamed built-in stays stored under its old id, which every version
+    knows, so an older Sunbeam neither drops the edit nor deletes it everywhere when it writes the library.
+- **Review fixes (same PR):**
+  - The renamed built-in is stored under its old id (see Ids); before, a Settings Sync round trip through an older
+    Sunbeam could delete the user's edit.
+  - The user's own prompt with an optional built-in's name replaces that built-in, as a repository prompt does
+    (`shadowedBy`, `builtinId`; "User (replaces a built-in)", "replaced by your prompt"), so users whose prompts
+    predate the new built-ins (Debug, Init, …) can still save them and reach them with `/debug`. `nameError` lets
+    the user's own prompts take an optional built-in's name, never a required one's.
+  - `ChatPanel.submit` takes the attachments before the fallback, gives them back with the command when its question
+    is cancelled, and starts sends in the order they were made (`sendOrder`; only the fallback and the start of the
+    send are chained, not the turn). The prompt editor's Send without a chat tab uses the fallback too.
+  - Empty `{{parameters}}`: `dropEmptyParameterLines` removes lines holding only the placeholder (with the blank
+    lines after them) from the body before the other variables are filled in; values such as `{{selection}}` and
+    `{{transcript}}` keep their blank lines.
+  - A unit test checks that every `RENAMED_BUILTIN_IDS` target is a built-in.
+  - Second round:
+    - A cancelled question gives the command and its attachments back through `restoreInput` (above a draft typed
+      meanwhile, images checked again) instead of `setInput(…, onlyIfEmpty)`, which dropped the command but kept the
+      chips for an unrelated draft.
+    - `/clear`, `/reset` and `/new` never fall back to a prompt of that name: Sunbeam starts a new session for them
+      (#178).
+    - One send chain per session in `ChatPanels` (`sendInOrder`), used by the chat tab and by sends without one, so
+      a send from a tab opened while a fallback question is open still goes second.
+    - `{{transcript}}` is quoted without the findings format (`withoutFindingsFormat`): a quoted review prompt made
+      Recap's prompt look like a review (`isReviewPrompt`), with finding cards on its answer.
+    - A prompt picked with `//` is sent as resolved (`submit(…, { fallback: false })`): one whose text starts with
+      `/debug` is not replaced by another prompt.
+- **Tests:** unit `slashFallback.test.ts` (parsing, slugs, id and name matching, priorities, advertised commands,
+  transforms and deleted built-ins, parameters, the built-ins' presence in `//`, the id migration);
+  `promptLibrary.test.ts` narrowed to the review and transform built-ins. Integration `review.test.ts`: against the
+  Codex-like mock (advertises `review`, `review-branch`, `review-commit`) `/review` runs natively, `/grill-me …` and
+  `/review-file …` send the library prompts with their parameters, and with the setting off `/learn …` is sent as
+  typed; against a mock without commands, a message sent while `/review-commit` asks for the commit goes after it
+  and the chip goes with the command, a cancelled question gives back the command and chip, and the prompt
+  editor's Send without a chat tab uses the fallback.
+
+## #139 — Temporary sessions: review follow-ups ✅
+
+Branch: `fix/139-temporary-review-followups`. Decisions (user, recorded in #139 on 2026-12-14) for the five P3
+findings from the #134 review:
+
+- **Improve:** the webview locks the editor on the click ("Improve…"), and `PromptEditor.improve` keeps it locked
+  through the prompt and target QuickPicks and the run, unlocking it in `finally` (or at once when it can't improve),
+  so text typed after the input was taken can't be replaced; a cancelled pick runs nothing.
+- **`extractResult`:** markers on their own lines win: the first line that is just `<result>` to the last line that is
+  just `</result>`, so neither a preamble that mentions the tag nor a result that contains the markers breaks it.
+  Without such lines, the first `<result>` to the last `</result>`.
+- **Cap:** `TemporarySessions.prune` also runs after `restore` / `markInterrupted` at startup, and `pruneSoon` runs it
+  2 s after `sunbeam.temporarySessions.keep` last changed (the Settings editor saves the number while it is typed,
+  and forgetting can't be undone). Calls are chained, so overlapping ones don't forget a session twice; a failed
+  prune is logged and doesn't stop later ones.
+- **Palette commands:** Rename and Archive resolve their session through `SessionsPanel.userSession`, which refuses a
+  temporary one with an information message (any argument source). Close on a temporary session cancels a running
+  run (an ended one is already closed); Delete runs `sunbeam.temporary.delete` (its own confirmation).
+- **Elapsed time:** `temporaryDescription` shows `running` instead of the duration while the run is in progress.
+- **Small decisions (Claude):** the lock label while the pickers are open is "Improve…"; Cancel shows then too but has
+  no run to cancel (Escape on the QuickPick does). `ScriptedPrompter.pickWith` may return a promise, so a test can
+  look at the UI while a QuickPick is open.
+- **Review fixes (same PR):** the debounced setting prune, line-anchored result markers, the prune chain's catch,
+  the webview's own lock on the click, and Close / Delete routed to the temporary row's Cancel / Delete. Second round:
+  - A prune while `pruneSoon` waits (e.g. a run that ends while the cap is being typed) is left to that pending
+    prune, so it never reads a value the user only passed through.
+  - The Markdown formatting buttons and Cmd+B / Cmd+I are disabled while Improve has the editor locked, because
+    `runAction` dispatches changes that read-only doesn't stop. Preview and Dictate keep their own rules.
+  - `keep` is untrusted (user JSON): `isValidTemporaryKeep` accepts only integers from 0 to 100. Any other value is
+    logged and nothing is pruned. Before, a string became `NaN` in `temporaryToForget`, which forgot every closed
+    session.
+- **Tests:** unit `temporarySessions.test.ts` (nested markers, a preamble that mentions the tag, the running
+  description, a lowered cap applied by overlapping prunes, a run ending while the cap settles, malformed caps, a
+  failed prune followed by a working one); integration `temporarySessions.test.ts` (the editor is locked during the
+  target pick, with the formatting buttons disabled, and unlocked after a cancel; palette Rename and Archive leave a
+  temporary session alone, Close leaves an ended one, Delete asks the temporary row's question).
+
+## #222 — Save as Start Option; Remote Control checkbox in New Session ✅
+
+Branch: `feature/save-start-option`. Decisions by the user on 2026-12-14, recorded on #222: the button sits next to
+Cancel / Create; it saves every shown setting pinned; the Remote Control checkbox is a normal form field driven by a
+harness field (`remoteControlCommand`, built in only for Claude Agent) and replaces the built-in preset; updating
+one of the user's own presets is offered first; the base preset's `_meta` and other commands are copied; the button
+is disabled without probe data; no "save as harness default".
+
+- **Start options (`src/harness/startOptions.ts`):** `resolveStartOptions(harness, presetId, remoteControl)` turns
+  the harness's command on (added with re-run on reconnect, or the preset's own form such as `/remote-control laptop`
+  marked to re-run) or off (every form removed). `LEGACY_REMOTE_CONTROL_PRESET`: a session whose `startPresetId` is
+  `remote-control` and no such preset exists now keeps Remote Control (`recordRemoteControl` for the form prefill).
+- **Harnesses:** `BuiltinHarness.remoteControlCommand` (Claude Agent: `/remote-control`) replaces the built-in
+  preset. Own decision: `sunbeam.harnesses[].remoteControlCommand` may set one for any harness (`""` clears a
+  built-in's), so Codex can get the checkbox from settings before #87 decides on a built-in, and integration tests
+  can use the mock agent.
+- **Session start (`SessionService`):** `startSession(…, { remoteControl })` keeps the choice on the record
+  (`startRemoteControl`); `runStartup`, reconnect `_meta`, the #152 fresh start and the Reset / new-in-place path
+  pass it on. Delegates and temporary runs leave it undefined (as the preset has it).
+- **Form:** `remoteControl` field (checkbox; `true`/`false` on the wire), placed after the settings. The model keeps
+  the user's tick, cleared when the harness or preset changes. `startOptionDraft()` builds the saved preset:
+  `pinnedOptions` (every shown value, then entries for options the probe never saw), the base preset's `_meta`, and
+  its commands with the checkbox applied (not added when the harness defaults run the command already).
+- **Saving (`NewSessionForms.saveStartOption`, `src/harness/presetSettings.ts`):** `presetToRaw`, `withUserPreset`
+  (replace by id or add; creates the entry; refuses duplicate entries or presets), `presetIdFromLabel`. The MCP
+  configuration tools share `idIndexes`, `isRecord` and the id pattern. The form waits until the registry offers the
+  saved preset (10 s), then chooses it. Own decisions: no confirmation beyond the replace question (the user started
+  it); refused when the workspace sets its own `sunbeam.harnesses` list (the user list would not show here) or the
+  harness lives only in workspace settings; a new name equal to an existing preset label (case-insensitive) replaces
+  that preset after asking; an updated preset keeps its description.
+- **Tests:** unit tests in `startOptions.test.ts` (checkbox over presets, legacy id, settings command, record and
+  reconnect), `newSessionForm.test.ts` (checkbox, prefill, draft, disabled button, chosen after saving) and
+  `presetSettings.test.ts`. Integration test in `test/integration/startOptions.test.ts`: save with Remote Control,
+  update it (Remote Control off), and start a session from it.
+- Not verified with the real Claude Agent (as for #28: #9).
+- Review fixes (branch review):
+  - Saving re-reads `sunbeam.harnesses` after the questions, inside the write queue the MCP configuration tools use
+    (`serializedSettingsWrite`, moved to `presetSettings.ts`), and puts only this preset into the current list.
+    Changes made meanwhile (Manage Harnesses, an agent, another window) are kept; when this very preset changed
+    meanwhile, nothing is written. Workspace and workspace-folder harness lists are both refused.
+  - A save that changes nothing writes nothing and says so (no wait for a registry change that never comes); a
+    failed write is reported to the user.
+  - The checkbox no longer moves or changes a command the preset already has; it only adds the command (at the end,
+    re-run on reconnect) or removes it.
+  - `startRemoteControl` from storage counts only as a boolean (`storedRemoteControl`); the legacy `remote-control`
+    prefill applies only when no preset of that id exists, as at session start.
+  - New ids are unique among the harness's presets (`-2`, `-3`, …); only the same name replaces a start option.
+- Review fixes, second round:
+  - After saving with the box cleared over harness defaults that run the command, the form keeps the cleared choice
+    for the session it creates (`presetSaved`); the warning also shows when the start option was already saved.
+  - A custom or registry harness whose User settings entry is gone (removed while the name was asked, or defined
+    elsewhere) gets no new entry with only an id and presets: the save is refused. Built-ins may get a new entry.
+  - The legacy `remote-control` fallback applies to Claude Agent sessions only, at start, on reconnect and in the
+    prefill (`resolveStartOptions` takes the harness id; `recordRemoteControl` the record's).
+
+## #213 — Harness probe checked with real agents ✅
+
+Branch: `feature/213-real-agent-probe`. Decisions by the user on 2026-12-14, recorded on #213: an opt-in suite run
+by `npm run test:real-agent`; agent settings files backed up before each run, compared and restored if changed; reset
+the model before closing only if switching models has a lasting effect; leftover probe sessions worked around in code,
+and the test removes only the ones it created (by session id). After the first run: delete Antigravity's leftover
+conversation file, and fix the mode drift in #213.
+
+- **Suite (`test/integration/realAgentProbe.test.ts`):** one test per built-in harness. It backs up the settings
+  files (`~/.claude/settings.json`, `~/.codex/config.toml`, `~/.gemini/antigravity-acp/settings.json`,
+  `~/.gemini/config/config.json`; restored and reported when changed), lists the sessions (`session/list`, own
+  process) before and after, runs `HarnessProbes` with an instrumented connector (launch, `session/new`, every
+  `set_config_option`, close; one launch only), and looks for new files naming the probe session in the agents'
+  session folders. It prints the models and the effort / mode choices per model. One agent:
+  `MOCHA_GREP="harness probe codex" SUNBEAM_REAL_AGENT=1 node scripts/run-integration.mjs` after `npm run build`.
+- **Findings (2026-12-14):**
+
+  | Agent | Models | Settings changed | In `session/list` | Files left | Probe, launch to close |
+  | --- | --- | --- | --- | --- | --- |
+  | Claude Agent 0.117.1 (ACP v1) | 14 | no | no | none | ~10.2 s (switches to full `claude-*` IDs 0.5–1.8 s each) |
+  | Codex 2.15.0 (`codex-acp`) | 9 | no | no | none | ~2.4 s (`session/new` 0.6 s) |
+  | Antigravity `agy` 1.5.29 | 8 | no | no | `conversations/<id>.db` (~416 KB) → fixed | ~2.0 s |
+
+  With the review fixes (drift reset, waiting for the agent to exit): ~10.4 s, ~2.6 s and ~2.7 s.
+
+  - Switching models has no lasting effect for any of them, so the model is not reset before closing (the issue's
+    workaround was not needed). `session/close` works everywhere; Antigravity offers no `session/delete`.
+  - The lists match what a session offers: they come from the probe's own `session/new` and each model switch.
+    Effort differs per model (Claude Opus 4.6 / Sonnet 4.6 lack `xhigh`; Claude Haiku 4.5 has no effort or fast
+    mode; Codex `persistent` only on gpt-6.3-astra; Antigravity orchestrator models have no thought level).
+  - Downloads: none in these runs (the `npx` packages were cached); `initialize` took 60–450 ms.
+- **Fix: Antigravity leftovers.** `LocalCli.probeLeftovers` (`src/harness/builtins.ts`) names the files the CLI keeps
+  per session, relative to home with `{sessionId}`; `buildHarnessDefinitions` carries it onto the definition only
+  when the local CLI is launched (the registry binary left nothing in `~/.gemini/antigravity-acp`).
+  `HarnessProbes` has an `afterClose(harnessId, sessionId)` hook. It runs once the agent process has exited
+  (`AcpConnection.waitForExit`, 3 s limit, logged when it runs out), so an agent still shutting down cannot write the
+  files again. `activate` wires it to `removeProbeLeftovers` (`src/harness/probeLeftovers.ts`), which deletes exactly
+  those files and only for a plain session id (letters, digits, `-`, `_`). The patterns include the SQLite `-wal` and
+  `-shm` files. What was deleted and what was missing go in one log line; a failure is logged.
+- **Fix: Claude mode drift.** Switching the probe to `claude-haiku-4-5` drops the mode from `auto` to `default`, and
+  every later model recorded `default`. `gather` (`src/model/harnessProbe.ts`) now switches to every model from the
+  default session: when an option other than the model differs from its value after `session/new`, it first switches
+  back to the default model, then sets those options back (only to values the agent offers; any it cannot set back
+  are logged). Each recorded value is the agent's own answer, independent of the order. On the real agents this
+  costs one extra round for Claude Agent (after `claude-haiku-4-5`) and one for Antigravity (`thought_level` after
+  `claude-opus-5-5`). The result's legacy modes are the ones `session/new` reported (a switch can send
+  `current_mode_update`). A first version guessed instead (an option the switch did not change took the default's
+  value); review showed it recorded different values for models that behave the same.
+- Own decisions: leftover patterns live on the built-in's `localCli` (verified for `agy acp` only); cleanup runs for
+  any harness whose definition has patterns, also after a failed or timed-out probe that got a session id.
+- Cleanup: the run's one leftover Antigravity file (from before the fix) was deleted. A first run looped (the
+  suite's fake fingerprint never matched the launch's, so the probe ran ~57 times against Claude Agent in 9 minutes);
+  nothing was left behind (`settings.json` unchanged, no transcripts). The suite now uses the real fingerprint and
+  fails on a second launch.
+- Follow-up: #220 (Codex's `collaboration_mode` category is logged on every option update, 17 times per probe).
+- **Tests:** unit tests for the drift (mock `probe-drift`: `keepOnModelSwitch`, `driftByModel`), `afterClose` (only
+  after the agent process exited, with the mock's `MOCK_AGENT_EXIT_DELAY_MS`; a failure does not fail the probe),
+  `probeLeftovers.test.ts` (exact files, unsafe ids, missing files, errors) and the resolver (patterns only for the
+  local CLI). Both new tests fail without their fix. The real-agent suite passes for all three agents.
+
+## #212 — Harness probe at startup; Model / Effort / Mode in New Session ✅
+
+Branch: `feature/212-harness-probe`. Decisions by the user on 2026-12-14, recorded on #212: probe every enabled
+harness at startup and when a harness changes; probe every model for its effort and mode lists; first workspace
+folder (else home); cache in `globalState`, used until a new probe succeeds; a preset prefills the fields and the
+user can override them; on failure use the cache, else hide the fields with a Retry note; downloads allowed; also
+speed / model config / other options and the agent's name and version in Manage Harnesses.
+
+- **Probe (`src/model/harnessProbe.ts`):** `HarnessProbes` runs one probe per harness at a time (a Retry or change
+  while one runs probes once more afterwards), 3 harnesses at once, 2-minute limit (the agent is ended on timeout,
+  also when it connects late). `gather` subscribes to updates before `session/new`, applies the setup through the
+  protocol adapter, then sets each model of the agent's model option and records the answer (or the
+  `config_option_update` that follows, 150 ms settle) per model. It closes the session (`session/close`, else
+  `session/delete`, 2 s limit) and disposes the connection. `sync(ids)` probes the harnesses whose launch fingerprint
+  (`launchFingerprint` in `src/harness/resolve.ts`) changed and forgets cached results of harnesses no longer
+  enabled. The fingerprint is read again after connecting, so the registry load during the first probe does not
+  cause a second one.
+- **Connections (`src/acp/ConnectionManager.ts`, `TrafficLog`):** `connect(…, { probe: true })` uses the probe auth
+  handler (`rememberedOnlyAuthHandler`: the remembered #13 method only; without one, or when it fails, the probe fails
+  instead of prompting, and the remembered method is kept) and logs to one pooled `ACP: <harness> (probe)` channel per
+  harness.
+- **Activation (`src/extension.ts`):** probes start right away, on a trust grant, and 1 s after harness changes
+  (registry load, settings edits). Not in test mode: integration tests call `api.harnessProbes` themselves, since the
+  built-in harnesses would launch real agents.
+- **New Session form:** `settingsFields.ts` builds the fields (model first, then effort, mode, speed, model config,
+  other; legacy modes stand in for a missing mode option) and `chosenOptions` the plan's `configOptions`.
+  `NewSessionFormModel` keeps the user's choices, cleared when the harness or preset changes; the view has
+  `settings` and `settingsNote`. The form re-renders when a probe starts or ends.
+- **Session start (`SessionService`):** `startSession(…, { configOptions })`: the form's list is complete and
+  replaces the defaults' and preset's config options (`withChosenOptions`; `_meta` and commands stay). A legacy mode
+  is never sent in `session/new` (nor a preset `mode` next to it); it is set with `session/set_mode` after creation.
+  The choice is kept on the record (`startConfigOptions`) for the #152 fresh start.
+- **Manage Harnesses:** the row shows `· <agent title> <version>` from the last probe.
+- Own decisions:
+  - Probe sessions get no MCP servers and no agent instructions (fast, no side effects).
+  - No setting to turn probing off; it follows workspace trust like reconnecting.
+  - A value equal to the agent's own is not sent, unless the harness defaults or the preset set that option (then
+    it is sent, so it replaces the preset's).
+  - A cached result shows with a note ("Settings from `<date>`; checking again failed: …") and Retry.
+- Not verified with real agents: Claude Agent, Codex and Antigravity model lists, per-model effort, and whether
+  switching models on the probe session has side effects (e.g. writing a default model) → #213.
+- Review fixes (PR #214):
+  - Retry in the form no longer waits for the probe inside the form's message queue (it blocked Create and Cancel).
+  - Probes sign in with the remembered method (agents such as Antigravity ask for `authenticate` on every process).
+  - On timeout the agent is ended at once, also when it connects later, and the probe stops before its next request.
+  - Per-model options are kept in a `Map` and looked up as own properties only (`constructor`, `__proto__`).
+  - A model is recorded only when the agent reported options for it (their model value is the chosen one); else the
+    form uses the default options for it.
+  - Cached results are validated in depth (options, choices, per-model lists, modes, agent info).
+- Review fixes, second round (PR #214):
+  - Cancellation reaches the launch: `ConnectionManager.connect(…, { signal })` and `AcpConnection.start` end the
+    agent process when aborted, also while it initializes (a timed-out probe no longer leaks an agent stuck in
+    `initialize`); a disposed connection never spawns again (v2 → v1 retry).
+  - `sync` records the enabled harnesses: a queued probe of a harness disabled meanwhile never launches, a running
+    one is aborted and records nothing, and Retry for a disabled harness does nothing.
+  - The fingerprint recorded is the one of the definition the launch used (`onLaunch`, read by `connect` before it
+    prepares the launch); a change during the launch is probed again when the probe ends.
+  - Everything about a removed harness is forgotten (also errors and fingerprints of harnesses that never succeeded),
+    so enabling it again probes it.
+  - Probes have their own broker (`ProbeInteractionBroker`): permission requests are cancelled and elicitations
+    declined, logged, never shown.
+  - The form's config list is complete: values the chosen model does not offer are left out (they could make an agent
+    with initial options refuse the session); preset entries for options the probe never saw pass on. A chosen
+    legacy mode drops the preset's `mode`.
+  - "New session from this one" falls back to the record's `startConfigOptions` (`recordStartConfig`) for sessions
+    restored disconnected, overlaid with live values.
+- **Tests:** unit tests in `test/unit/harnessProbe.test.ts` (per-model options, close and process end, cache,
+  failures, sign-in, fingerprint sync, Retry while running, timeout; fields and chosen options),
+  `newSessionForm.test.ts` (settings, preset prefill, notes, replaced session) and `startOptions.test.ts` (chosen over
+  preset, legacy mode, record). Mock agent: `configByModel` and the `probe-models` scenario. Integration test
+  `test/integration/harnessProbe.test.ts`: no probe session in the store, per-model fields in the form, the session
+  starts with them, Retry for a missing agent.
+
+## #187 — File cards: images and files agents return, with actions ✅
+
+Branch: `feature/187-file-cards`. Decisions by the user on 2026-12-12 and 2026-12-14 are recorded on #187: both ACP
+blocks and a `send_file` MCP tool; preview in VS Code editor tabs (no lightbox); images and ordinary files only
+(audio #188, video #189); cards point to the path and keep no copy; a `sunbeam.chat` inline limit; files outside the
+session's folders get a card with a marker, no thumbnail, and a confirmation once per card before opening (per item
+and path since #210); `send_file` items are standalone transcript items; cards sit inline where their block came.
+
+- **Model:** `blocksText` (`src/model/adapters/common.ts`) no longer writes `[name](uri)` or embedded text for file
+  blocks. Each file attachment gets `sunbeamOffset`, its position in the message text, and `MessageChunk` shifts it
+  by the text already there. `textWithFileLinks` puts the links back for plain-text uses (`{{transcript}}`).
+  Attachments cached before #187 have no offset and keep the old rendering (text links; agent images after the text).
+- **Cards** (`src/chat/fileCards.ts`): `fileSource` reads a block into a local file / http(s) link / other link /
+  embedded content. `fileCard` builds the view. `FileFactsCache` keeps `fs.stat` (size, missing) and thumbnails behind
+  synchronous lookups and re-renders the chats when they change, like `FileExistenceCache` (#24). Thumbnails are read
+  only inside the roots (symlinks resolved), within the limit, and go through the #59 image registry. Images in tool
+  calls are now cards too; the user's own prompt images are unchanged.
+- **Actions** (`src/chat/fileActions.ts`): the webview sends `fileAction` (item id, card index, action), validated
+  in `webviewMessages.ts`. The host resolves the block from the transcript (`fileCardSource`), never from the
+  webview. The outside-folders confirmation and the Save As dialog go through `Prompter` (new `saveFile`) so tests
+  can script them. A "yes" is remembered by the chat manager for the window, so reopening the tab does not ask again.
+- **`send_file`** (`src/mcp/ui/uiTools.ts`, `uiControl` group): existing files only (absolute, or relative to the
+  session folder), at most 20, all or nothing. `SessionStore.addSentFiles` adds a `files` transcript item right after
+  the caller's latest tool call whose title or input names `send_file` (else at the end). On a replay
+  (`beginReconnect('replay')`) these items are set aside and go back after their tool call when it is replayed, or at
+  the end when it is not. Search finds them by caption and path.
+- Own decisions:
+  - Preview vs Open: Preview opens Markdown in the Markdown preview and anything else with `vscode.open` in a preview
+    tab. Open and Open to the Side open a pinned tab. PDFs use `vscode.open` (VS Code has no built-in PDF viewer; a
+    PDF extension takes over when installed).
+  - Reveal in Explorer outside the workspace folders offers Reveal in File Manager instead (the Explorer cannot show
+    the file).
+  - The inline limit is in MB, measured as base64 like the #59 image limit (default 5, 0.1–50).
+  - Embedded content opens from a private `<tmpdir>/sunbeam-files-XXXXXX/<hash>/<safe name>`; Save As defaults to
+    the session folder.
+  - Like other chat links, opening a file uses the active editor group, so it covers the chat tab.
+- Not verified with a real agent: that Claude Agent and Codex title the MCP tool call so that it contains
+  `send_file` (the card then goes after it; otherwise at the end of the transcript) → #205.
+- Review fixes (PR #207):
+  - `send_file` cards anchor only to a `send_file` call of the current turn that is pending or in progress and has
+    no files yet, matched by the tool name (`send_file`, `…__send_file`) or title, not a mention in other input.
+    Otherwise they go at the end.
+  - The thumbnail cache is least recently used. Thumbnails a render used in the last 10 s are never dropped. A
+    thumbnail read again after it was dropped re-renders only when its data was gone (`ImageRegistry.register`),
+    which ends the endless reload with more than 64 image cards. Entries are keyed by file, modification time,
+    session folders and limit.
+  - Text-only consumers write files back in (`textWithFileLinks`, `blocksPlainText`): delegate and temporary-run
+    replies (`lastReply`), session messages, compaction summaries. Embedded text resources come back as their text,
+    as before #187.
+  - Embedded content is written to a private `mkdtemp` folder with exclusive creates (`wx`), removed on shutdown,
+    instead of a fixed shared temp path.
+  - Cards split agent Markdown only at block boundaries (`blockBoundary`): after the paragraph or list the offset
+    falls in, and never inside a code fence.
+  - `send_file` refuses relative paths when the session has no folder.
+- **Tests:** unit tests in `test/unit/fileCards.test.ts` (offsets, chunk shifts, links in plain text, sources, card
+  flags, chat items, `fileCardSource`, `send_file` placement and replay, message validation, safe names), `send_file`
+  in `uiControlMcp.test.ts`, updated `images.test.ts`. Integration test `test/integration/chatFiles.test.ts` with the
+  new `files-v1` mock scenario: cards in order, flags and actions, Preview, Open, Copy Path, Save As, and the
+  outside-folders confirmation. `chatImages.test.ts` now expects the agent's image to open from `sunbeam-files-*`.
+
+## #182 — Startup reconnect waits for initial ACP Registry load ✅
+
+Branch: `fix/182-startup-reconnect-registry`. Decisions by the user on 2026-12-14; recorded on #182.
+
+- **Cache-first hydration (`src/harness/registryCache.ts`, `src/harness/HarnessRegistry.ts`):** `RegistryCache` gains
+  `readCached(url)` (reads the on-disk cache immediately, even when stale, only when its URL matches `url`) and
+  `clearMemory()`. `RegistryCache.get(url)` likewise falls back to the cached copy on fetch error only when its URL
+  matches `url`. `HarnessRegistry.refresh()` hydrates from a matching on-disk cache right away before the network
+  fetch finishes and runs local CLI detection (`detectLocalCommands`) independently, so a slow network fetch never
+  blocks cached registry harnesses or local CLIs.
+- **Readiness wait (`src/harness/resolve.ts`, `src/harness/HarnessRegistry.ts`, `src/acp/ConnectionManager.ts`,
+  `src/model/SessionService.ts`):** `needsLocalCliDetection` and `needsRegistryLoad` identify harnesses whose launch
+  still depends on local CLI probing or the ACP Registry (custom harnesses and settings `command` overrides skip the
+  wait). `HarnessRegistry.ensureReady(harnessId, variant)` waits for in-flight local CLI detection (including on
+  workspace trust grants) and for the first registry load up to a 5 s bound while letting the background fetch keep
+  running up to its 15 s timeout. Called from `ConnectionManager.connect` and from `SessionService.reconnect` before
+  acquiring a reconnect concurrency slot so non-registry sessions never queue behind a slow fetch.
+- **Tests:** unit tests in `test/unit/harness.test.ts` (`needsRegistryLoad`, `needsLocalCliDetection`, `readCached`,
+  mismatched-URL handling, `RegistryLoadGate` wait/timeout/supersede/clear) and `test/unit/phase8.test.ts` (waiting
+  sessions do not hold reconnect concurrency slots and wait once via `skipReadyWait`); integration test in
+  `test/integration/phase8.test.ts` covering stale on-disk cache while the HTTP fetch is still pending, cold-start
+  single bounded wait at concurrency 1 with a non-registry session not waiting, changed `sunbeam.registryUrl`, and
+  offline error message (`simulateReload({ resetRegistry: true })`).
+- **Review fixes:** `SessionService.doReconnect` passes `{ skipReadyWait: true }` to `ConnectionManager.connect`
+  on the initial variant (already awaited outside the concurrency limiter) so cold-start timeouts never wait a
+  second time or hold a slot; `HarnessRegistry` tracks `localDetectionTrusted` so a workspace trust grant re-runs
+  probing if an untrusted probe was finishing, skips waiting on background local-CLI refreshes once detected for
+  the current trust state, and delegates load coordination to `RegistryLoadGate`.
+
+## #203 — Session Info: Environment and Settings sections (config moves out of the Sessions panel) ✅
+
+Branch: `feature/203-session-info-settings`. Decisions by the user on 2026-12-14; recorded on #203.
+
+- **Environment (`src/views/InfoTreeProvider.ts`, `infoPresentation.directoryRow`):** replaces the Branch section and
+  shows whenever the focused node has a working directory (effective roots, so subagents show inherited ones). Rows:
+  branch (only when the folder exists and is in git), Working Directory, then one row per additional directory
+  (description `additional`). A missing folder gets a `warning` icon and `not found` on its row; the old warning row
+  above the sections is gone. Ids `<nodeId>/environment/{branch,cwd,dir/<path>}`.
+- **Settings:** `fieldRows` without the cwd row, expanded, hidden when empty; ids `<nodeId>/settings/<field>` and
+  `<nodeId>/settings/other/<optionId>`. `fieldRows` gained a `readOnly` flag; read-only rows use
+  `sunbeam.readOnlyField.*` (was `sunbeam.subagentField.*`) and have no click. Read-only for subagents, delegate
+  and temporary sessions (user decision: delegates and temporary sessions show the same sections, read-only);
+  the section description says `read-only`.
+- **Sessions panel:** the Config node and its field, option and agent-instructions elements are removed from
+  `SessionsTreeProvider`.
+- **Commands and menus:** `SessionsPanel` resolves Session Info elements (`nodeId`) as command targets, so Change
+  Effort… works from the Model row; the working-directory commands act on a directory row's own path (a subagent's
+  inherited folder included). Additional-directory rows use new `sunbeam.info.revealDirectory`,
+  `openDirectoryInNewWindow` and `copyDirectoryPath` (neutral titles; hidden from the palette). Menus moved from
+  `view == sunbeam.sessions` to `view == sunbeam.info`. The branch review actions now need the section
+  `contextValue` `sunbeam.info.section.environment branch`, so they are not offered outside git.
+  `CHANGE_SETTING` moved to `InfoTreeProvider.ts`; `InfoTreeProvider` takes the locale for the Context row.
+- **Tests:** unit (`directoryRow`, read-only `fieldRows`); integration: `infoPanel` (layout, subagent settings,
+  inherited cwd, new standalone suite for additional and missing directories and the copy commands), `sessionsPanel`
+  (Settings rows in Session Info, the Model row's click), `chatSettings`, `delegateSessions` (read-only Settings,
+  Environment), `phase8` (missing folder flagged on its row), `git` (branch row inside Environment). Shared helper
+  `test/support/infoTree.ts`. The merge-base "empty list after push" git test failed once in a combined run and
+  passed alone (timing flake, see #109).
+
+- **Review fixes:** repeated additional directories (imported sessions, subagent updates) get one row, so tree item
+  ids stay unique. A drilled-in subagent refreshes when an ancestor's change alters the roots it inherits (the
+  provider remembers the focused node's effective roots from the last render; other ancestor changes still do not
+  refresh). In read-only Settings the Agent Instructions row uses `sunbeam.readOnlyField.agentInstructions` and does
+  not open the editable setting. Also fixed in `harnessIcons.ts` (#200): the archived SVG wrapper finds the root
+  `<svg>` with a small scanner that skips the prolog (XML declaration, comments, processing instructions, doctype)
+  and honours quoted attribute values, so an `<svg>` inside a leading comment no longer yields a malformed icon.
+  Tests: integration (`infoPanel`: repeated path, inherited roots refresh, read-only Agent Instructions) and unit
+  (`harnessIcons`: comment, doctype, quoted `>`, self-closing root).
+
+## #200 — Crossed-out harness icon on archived chat tabs ✅
+
+Branch: `feature/200-archived-tab-icon`. Decisions by the user on 2026-12-12; recorded on #200.
+
+- **Archived icon variants (`src/harness/harnessIcons.ts`):** `HarnessIconCache.forHarness` and `forSource` accept
+  `{ archived: true }` and generate cached `<key>-archived-light.svg` / `<key>-archived-dark.svg` files. Each wraps
+  the harness icon (nested `<svg>` with a synthesized `viewBox` when needed, or a `data:image/png;base64,…` `<image>`
+  for PNGs) in a 16×16 SVG dimmed to 55% opacity with a masked diagonal slash matching `src/chat/webview/customIcons.ts`
+  and themed to light/dark icon foregrounds. Derived offline from the cached base icon when already on disk; `prune`
+  and `keepAlive` include the archived files under the same key.
+- **Tab updates (`src/chat/ChatPanels.ts`, `src/extension.ts`):** `tabIcon` passes `{ archived: root.record.archived }`
+  for both sessions and subagents (`store.rootOf`), and `onDidChangeSession` refreshes the icon across
+  `store.subtree(c.sessionId)` on `record` changes (skipping unrelated record updates via a per-tab key). Tab titles
+  and the prompt editor tab stay unchanged.
+- **Tests:** unit tests in `test/unit/harnessIcons.test.ts` (SVG/PNG generation, `viewBox` synthesis, fixed-color
+  SVGs, offline derivation, `prune`, `keepAlive`); integration test in `test/integration/chat.test.ts` (archive,
+  unarchive, open subagent tab, serializer restore while archived, unchanged titles).
+
+## #162 — Answered permissions behave like tool calls ✅
+
+Branch: `feature/162-permission-tool-cards`. The scope grew from "collapse answered permission cards" to
+"treat them like tool cards". Decisions by the user on 2026-12-12 are recorded on #162.
+
+- **Shown tool calls:** an answered permission (any outcome, including cancelled or "Not answered") is a compact card
+  in the tool-card style, collapsed by default. It takes one line: shield, title cut with an ellipsis (full title on
+  hover) and outcome. It expands to the tool title, description and input summary (`collapsible`, key
+  `<id>/details`). When there are no details it is a plain row without a chevron.
+- **Hidden tool calls:** in `toolGroups.ts`, permission requests join the run and no longer split it. Answered ones
+  fold whatever the outcome, and pending ones keep their card, like failed tool calls. The line counts them
+  separately, and parts that are zero are left out.
+- Own decisions: a pending permission stays visible inside its run and does not split it. When no tool call is
+  running or pending, the group line shows the title of the pending permission with a shield icon instead of the
+  spinner (rare, because the agent usually reports the tool call first). Test mode reports `expanded`, `oneLine`
+  and `hidden` for permission items.
+- Review fix: the outcome is the agent's option label and can be long. On one line it is cut with an ellipsis,
+  takes at most half the line and shows in full on hover (and wraps when the card is open). The title keeps a
+  3em minimum, so a long label can no longer squeeze it to nothing or push the outcome past the card's edge.
+- Review fixes (second pass): check `outcome !== undefined` in both grouping and rendering with an `Answered`
+  fallback when an agent's option name is empty; apply `min-width: 0` and `overflow-wrap: anywhere` to the expanded
+  title and outcome so unbroken strings stay inside the card; render a non-interactive status line (no chevron,
+  button role or toggle tooltip) when a group has no foldable cards (e.g. a pending-only permission run).
+- **Tests:** unit tests in `toolGroups.test.ts`. The integration suite `chatToolCalls.test.ts` covers the
+  pending card staying visible, the count, folding, the compact card, its style, expand/collapse and the open state
+  surviving a re-render. `chat.test.ts` now expects the answered card in tool style and the pending one in
+  widget style. The `chat-tool-groups` mock scenario gained `rawInput` and an agent message after the first run.
+
+## #196 — Unit tests: mocha hangs after a failure (leaked handle) ✅
+
+Branch: `feature/196-mocha-exit`. Follows #172, closed as environmental on 2026-12-12 (a stall of the whole mocha
+process, which no test code can prevent; not reproducible with all 18 cores busy). The user decided the approach on
+the same day (#172): name the leak, fix it, then add `--exit`.
+
+- **Cause:** `close()` of the test MCP client (`test/support/mcpClient.ts`) waited for every request still in flight
+  in the stdio bridge, with no bound. After a tool call that never answered, the teardown timed out before
+  `loopback.dispose()`, and the loopback server and its sockets kept Node alive. Reproduced: the run was killed after
+  120 s.
+- **Fix:** `close()` aborts requests still in flight (the bridge's `fetch` gets an `AbortSignal`), so the call
+  fails at once with "Sunbeam MCP unreachable". The configMcp, delegationMcp and uiControlMcp teardown hooks
+  dispose the loopback server in a `finally`.
+- **Smaller leak:** `AcpConnection.shutdown()` left its 2 s `session/close` timeout armed after the agent answered,
+  which kept the process alive for up to 2 s. The timers are now cleared.
+- **Open-handle report:** `test/support/openHandles.ts` is a mocha root hook (`--require`). After the run it waits up
+  to 1 s for closing handles, then lists the resources opened since load (sockets with their peer, servers with
+  their address, child processes with their command) on stderr. A clean run prints nothing. Mocha's own timer for
+  the hook is not counted as a leak (#309).
+- **`--exit`:** `test:unit` runs mocha with `--exit`, so a future leak shows up in the report instead of hanging
+  the gate. The hook is built as its own esbuild entry (`scripts/build.mjs`) and is a Knip entry.
+- **Tests:** a unit test checks that closing the client ends a tool call that never answers. Checked by hand: a
+  stalled quota test with a leaked timer is reported, and the run exits right after the failure.
+
+## #184 — Lost `globalState` writes (flaky Prompt Library test) ✅
+
+Branch: `feature/184-prompt-library-lost-delete`. Decisions by the user on 2026-12-12; recorded on #184.
+
+- **Cause (a VS Code bug, checked in 1.150's `ExtensionMemento`/`MainThreadStorage`):** `globalState.update` changes
+  the extension host's copy and flushes it on a 0 ms timer. The main process sends every write back with the
+  extension's whole state, and the copy is replaced by it. When the echo of an earlier write lands between a newer
+  `update()` and its flush, the flush sends the old state: the newer write is lost. In the flaky run, the MCP UI-control
+  suite's delete of "From agent" was lost, and the prompt showed up in the Prompt Library suite's `//` list. A repro
+  that saves one prompt while deleting another lost the delete in 27 of 60 iterations.
+- **Fix:** `src/util/consistentMemento.ts` wraps `context.globalState`, and every module writes through it (auth
+  methods, `.mcp.json` approvals, Prompt Library, recent harnesses). Writes run one at a time. `get` returns a
+  pending write's value. After each write the stored value is checked; a lost write is logged and written again (3
+  attempts, then the write fails). `setKeysForSync` still goes to `context.globalState`.
+- Review fix: the recent-harness write in `SessionsPanel` is not awaited, so a write that fails all 3 attempts is
+  now caught and logged instead of becoming an unhandled rejection.
+- **Isolation:** the Prompt Library suite starts with `PromptLibrary.clearUserLibrary()`.
+- **Tests:** unit tests model VS Code's flush and echo: without the wrapper they lose a write, with it they keep all
+  writes. An integration test overlaps saves and deletes 40 times; it failed without the fix.
+- **Verification (user decision):** the MCP UI-control and Prompt Library suites passed 10 runs in a row together,
+  plus one `check:full`. This replaces the issue's "10 full integration runs".
+- Known limit: a Settings Sync change to the Prompt Library that arrives while a local write of it is being checked
+  is overwritten by the local write. This is the same as before, where the later write won.
+
+## #192 — Icon cache: no copies per reinstall, pruning ✅
+
+Branch: `feature/icon-cache-dedupe`. Decisions by the user on 2026-12-12; recorded on #192.
+
+- **Keying:** local icon files (the bundled fallback `media/sessions.svg` and harness `icon` paths) are keyed by a
+  hash of their content, not path and mtime, so a reinstall or rebuild reuses the existing entry and an edited file
+  gets a new one. Downloaded icons stay keyed by URL (offline after the first fetch).
+- **Pruning:** `HarnessIconCache.prune` runs once per activation after the registry has loaded (`extension.ts`). It
+  keeps the icons of all harnesses (`registry.getAll()`) and the fallback, and deletes every other file in the
+  icon folder, stale `*.tmp` files included. It is skipped when no registry document loaded, so the registry icons'
+  offline copies stay.
+- Implementation choice: VS Code windows share the icon folder and a workspace may configure harnesses other windows
+  do not know, so prune also keeps icons handed out in this session and files used in the last 24 hours (a cache hit
+  refreshes the file's mtime). The stale copies from earlier installs are removed on the first activation that is
+  at least a day after their last use.
+- Review fixes: a window marks the files of every icon it handed out as used every 6 hours (`keepAlive`), so another
+  window's prune keeps icons still shown in open tabs or the Quota panel. A successful download is no longer held in
+  memory for the session: each request checks the disk again and fetches the icon again if another window removed it.
+  The Quota panel asks for its icons again when its webview (re)loads. Temporary file names are unique per write, since
+  two local files with the same content now share a key and may be stored at the same time.
+
+## #191 — Quota panel logos, green bars ✅
+
+Branch: `feature/quota-green-icons`. Reported and decided by the user on 2026-12-12; recorded on #191.
+
+- **Bug:** the harness logos never loaded in the Quota panel; it showed a broken image. `context.globalStorageUri`
+  uses the `vscode-userdata:` scheme in VS Code 1.150, and the webview root for the icon folder was that URI while the
+  icon URLs are `file:` URIs. VS Code serves a resource only under a root of the same scheme. `extension.ts` now
+  builds one `file:` URI for the icon folder and gives it to both the icon cache and the panel. Reality differs from
+  what the code assumed: **any webview root under `globalStorageUri` must be converted with `Uri.file(...fsPath)`.**
+- In test mode the panel reports each harness icon's load state (`codicon`, `loading`, `loaded`, `broken`); a new
+  integration test loads a local SVG logo through the cache into the webview (it failed with `broken` before the fix).
+- Normal bars are green (`charts.green`); the track is a neutral 15% tint of the text color for every state.
+- Seen while debugging, not changed: the icon cache keeps a new copy of the bundled fallback icon each time the
+  extension is reinstalled (keyed by path and mtime; 33 copies of 500 bytes on the user's machine) → #192 (fixed).
+
+## #186 — Compact Quota meters ✅
+
+Branch: `feature/compact-quota-layout`. Requested by the user; decisions are recorded on #186.
+
+- Each meter is two lines around its bar (`quotaPanel.ts` `renderMeter`, `quotaPanel.css` `.meter-line`): the pool
+  name left and the percent left right above it; the meter label left and the reset countdown right below it, in the
+  smaller description color. The separate uppercase pool heading is removed; the pool name repeats on every meter.
+- Meters without a percent are left out (user decision): a credit balance (Codex `credits/balance`) or an amount used
+  without a limit. `quotaPools` drops them, and a pool they leave empty; the panel skips a harness with nothing left.
+  `QuotaMeterView.amount` is gone and `usedPercent` is required. A pool that never had meters (only a state) stays.
+- A stale "reset" meter keeps both lines without the bar. Long names truncate with an ellipsis;
+  the percent and countdown never shrink. The bar's accessible label now includes the pool name.
+- Not checked by hand yet: the layout in the running extension in light, dark and high-contrast themes.
+
+## #183 — Quota view and status bar ✅
+
+Branch: `feature/183-quota-panel`. Requested by the user; requirements and decisions are recorded on #183.
+
+- **Real agents (checked 2026-12-12):** `@agentclientprotocol/claude-agent-acp` 0.117.1 and
+  `@agentclientprotocol/codex-acp` 2.14.1 advertise `quota: {}` (v1 and v2) and answer `quota/status`; both push
+  `quota/status_update`. Claude: pool `plan` (5-hour, weekly, weekly incl. overage), `seven_day_<model>` per model,
+  `extra_usage` (monthly cap); percents and reset times. Codex: its rate-limit pools (primary / secondary windows) and
+  `credits` (`balance` with only `remaining`, `spend_cap` with used / limit). Gemini CLI 0.73.0: none. Antigravity and
+  GitHub Copilot CLI not checked.
+- **Behavior (user decisions):** see overview §6.2a. Grouping harness → pools → meters; percent left everywhere
+  (bar shows what is used); compact countdowns; one status bar item per meter for connected harnesses only, with the
+  harness's codicon (status bar items cannot show images; the view shows the icon image); refresh after every turn
+  and from the view's title action; greyed out after a disconnect; dropped when the harness is disabled; the percent
+  is calculated from the limit when not reported and never invented; the Account Limits row is removed; the view
+  sits in the existing Session Info container, which keeps its name.
+- **Implementation:**
+  - `model/QuotaTracker.ts`: the newest non-empty snapshot per harness (from any of its sessions; kept after the
+    connection ends, while `SessionLive.quota` is still cleared), `connected` from the harness's connected sessions
+    that advertise `quota`; `harnessesChanged()` drops disabled or removed harnesses (registry `onDidChange`).
+  - `SessionService.noteTurn`: on a new `lastTurnEndedAt` (change events are batched, so a short turn may never
+    show as running) a connected session with `quota` gets `quota/status`.
+  - `chat/webview/quotaFormat.ts` (pure, shared by the webview and the host): `usedPercentOf` (the percent rule),
+    `remainingPercent`, `formatCountdown`, `windowTag`, `meterTags`.
+  - `views/quotaPresentation.ts`: the view model and the status bar entries (severity, tooltips, amounts; the #51
+    helpers moved here). `views/QuotaView.ts`: the `WebviewViewProvider` (`sunbeam.quota`; icon images from the
+    harness icon cache through `localResourceRoots`, `img-src` in the CSP), the status bar items
+    (`statusBarItem.warningBackground` / `errorBackground`) and `sunbeam.quota.refresh` (replaces
+    `sunbeam.refreshQuota`). Webview `chat/webview/quotaPanel.ts` + `.css`, bundle `dist/quotaPanel.js` (budget
+    64 KiB). The bar's width is set through the CSSOM (the CSP blocks inline `style` attributes).
+- **Small choices:** status bar items sit on the right, in the view's order. The countdown in the view redraws every
+  30 s, the status bar tooltips every minute. "Refresh Quota" with no connected session of any listed harness says
+  so. A snapshot without pools (Claude before its first usage read) never replaces a good one.
+- **Tests:** unit `quota.test.ts` (parser and severity from #51; percent rule, countdowns, tags, view and status
+  entries, tracker), `sessionService.test.ts` (`quota/status` after a turn), `sessionsPanel.test.ts` (no Account
+  Limits row). Integration `quotaPanel.test.ts`: the view against the `quota` mock scenario (pools, meters, percent
+  left, calculated spend-cap percent, countdown), status bar texts and tooltip, the update after a turn, greyed out
+  after close, removed when disabled.
+- **Own review:**
+  - An empty snapshot after a non-empty one from the same connection (Claude after an account change, or once its
+    windows reset) removes the harness's entry; only a connection's first empty snapshot is ignored.
+  - A meter past its reset time shows "reset · waiting for new data" (no bar, neutral color) in the view and
+    "reset" in the status bar. A connected harness is asked once per passed reset time for a fresh snapshot, so an
+    agent that keeps reporting the ended window is not asked on every update.
+  - Amounts say whether they are left or used ("3 used", not "3 used left").
+  - Icons are asked for only once the harness is known, and again after the registry changes.
+  - Agent-supplied labels are escaped in status bar texts (no `$(…)` icons).
+  - When the set of status bar items changes, all are created again in display order (a priority is fixed at
+    creation).
+  - Tests: unit (empty snapshots, stale meters, used amounts, escaping) and integration (`quota-reset` scenario:
+    reset display and one refresh).
+- **Second review:**
+  - The tracker is fed by the store's new immediate `onDidChangeQuotaSource` (quota set, connection up or down,
+    top-level session removed), in order, instead of the batched session changes, which keep only the latest value:
+    a first snapshot followed by a disconnect, a populated snapshot followed by an empty one, or a deleted or
+    forgotten session (its pending changes are dropped) were lost between two flushes. The tracker coalesces its own
+    `onDidChange` to one per task.
+  - Refresh Quota asks one connected, quota-capable session of every enabled harness, also one without a shown
+    snapshot (a failed first fetch, a cleared entry).
+  - `toQuotaSnapshot` marks a snapshot without a `pools` list, or without a valid pool, as `malformed`; the tracker
+    ignores it, so only an explicit `pools: []` clears what is shown.
+- **Not checked by hand yet:** the view's look in light, dark and high-contrast themes (F5).
+
+## #180 — Chat: Reset session button ✅
+
+Branch: `feature/180-reset-session-button`. Requested by the user: a button below the composer that resets the
+session with the `/clear` logic of #178.
+
+- **Behavior (user decisions, #180):** a **Reset session** button (codicon `refresh`, as the refresh actions) right
+  of Dictate. For all agents it replaces the session at once, no confirmation: same harness, folder, additional
+  directories, preset, title, group and settings; old one closed and archived; tab, list place and selection follow.
+  No prompt is sent. A running turn is stopped and the session reset; queued prompts move to the new session; the
+  composer's draft (text and attachments) goes to the new session's composer.
+- **Implementation:** webview message `resetSession` (with the draft text; `parseWebviewMessage` validates it,
+  user-driven sessions only) → `ChatPanelDeps.resetSession` → `SessionsPanel.resetSession`, which runs the #178
+  `replaceInPlace` under `SessionService.whileReplacing` with `stopTurn`. The draft is put into the new session's
+  composer with `setInput` / `attach` (the old tab already shows the new session).
+- **Small choices:** the running turn is cancelled only after the new session started, so a failed launch leaves
+  the old session untouched (turn and queue). Queued prompts are taken before the cancel, which would otherwise hand
+  them back to the old composer. Disabled while disconnected (with the composer); not shown for temporary and
+  delegate sessions (no composer). Tooltip: "Reset session: a new session takes this one's place".
+- **During the launch** (own review): `SessionLive.replacing` (set by `SessionService.whileReplacing`, also for a
+  `/clear` replacement) disables the composer with the reason "Starting a new session in place of this one…", so
+  nothing typed meanwhile is lost with the tab, and the Reset button cannot be clicked twice. The draft's
+  attachments are read once the new session is up (IDE actions may add some meanwhile). The service's busy check
+  reads the same flag.
+- **Second review:** the hand-off is atomic. Once the new session is up, `SessionService.handOff(old, new)` moves
+  the old queue over and redirects everything submitted or steered to the old session (a prompt editor still open
+  on it) to the new one until the replacement ends; the moved prompts wait (`held`, counts as busy) until
+  `releaseHandOff`, after the `/clear` replacement's startup, at once for a reset. A reset sends no startup commands
+  (preset or harness) and no prompt; `/clear` still runs them, then its trailing text. A `/clear` redirected to the
+  replacement is dropped. The webview freezes the input, toolbar and queue on the Reset click, before the host's
+  `replacing` arrives; the queue's Edit and Remove are disabled (and ignored by the host) while `replacing`; after
+  the reset the tab gets an update so a refused reset leaves nothing frozen (a disposed panel posts nothing).
+- **Tests:** unit `chat.test.ts` (message parsing), `sessionService.test.ts` (the composer disabled, with its reason,
+  while a replacement runs; `handOff` moves the queue and later input in order, held until released). Integration
+  `chatReset.test.ts`: idle reset (title, harness, folder and model kept; old one closed; no prompt; draft in the new
+  tab; old tab replaced) and busy reset (turn cancelled, checked by its stop request since the agent's cancel answer may
+  not beat the close; queued prompt sent by the new session, pasted image in the new composer), and a preset's startup
+  command not sent again; `chatComposer.test.ts` checks the button's place, icon and tooltip.
+
+## #178 — `/clear` in Claude Agent starts a new session ✅
+
+Branch: `fix/178-clear-new-session`. Reported by the user: every `/clear` in a Claude Agent session ended in an
+error.
+
+- **Cause (verified in the installed adapter):** `@agentclientprotocol/claude-agent-acp` 0.117.1 refuses a typed
+  `/clear`, `/reset` or `/new` with JSON-RPC -32600 ("… would start a new conversation that this session can't
+  follow. Start a new session to clear the context.", `dist/adapter-command.js`, upstream #906): Claude Code's
+  `/clear` mounts a new conversation, but the ACP session ID still names the old one. It also drops `clear` from
+  `available_commands`; a user command named `clear` still runs. 0.115.1 and 0.116.0 accepted `/clear`.
+- **Behavior (user decisions, #178):** for an agent that refuses it, Sunbeam never sends the command. A new session
+  with the same harness, folder, additional directories, start preset, title and settings (every select/boolean
+  config option and the legacy mode) takes the old one's place as "New session from this one" (#33) does: the old
+  one is closed and archived, an extension-created worktree moves to the new one. The text after the command is
+  the new session's first prompt (after the preset's startup commands). The chat switches to the new session.
+- **Which agents:** `commands.agentRefusesNewConversation`: `agentInfo.name` ending in `claude-agent-acp` or
+  `claude-code-acp`, version 0.117.0 or later (or unknown), and no advertised command of the typed name. Any other
+  agent that answers with the same refusal (`isNewConversationRefusal`, matched on the message) gets an information
+  message with **Start New Session** instead of an error, and the turn ends with stop reason `refusal`.
+- **Where:** `SessionService.prompt` with `userInput` (from `submit` and the queue drain), user sessions only (not
+  temporary or delegate ones) and only without attachments (with them the command is not the message's last text
+  block, so the adapter does not read it as a command). Startup commands and initial prompts (`runStartup`) are
+  never intercepted, so a preset's `/clear` cannot replace sessions in a loop. `steer` sends such a command
+  through `submit` instead of steering it (the adapter refuses a steered `/clear` too): it waits for the turn's end.
+  The host hook `newConversation` is `SessionsPanel.startInPlaceOf`; `SessionService.copySettings` copies the
+  settings.
+- **During the replacement** (own review): `SessionService.whileReplacing` holds the old session busy until the
+  replacement is done, so typed and queued prompts wait instead of starting a turn the close would stop; a second
+  `/clear` meanwhile is ignored. Prompts still queued are taken before the old session closes
+  (`takeQueuedPrompts`, without further `/clear`s) and queued for the new session after its startup and first
+  prompt. `replaceSession(…, announce)` fires `onDidReplaceSession`, so the old chat tab, list place and selection
+  follow the new session (as on a #152 fresh start). If the launch fails, the old session's queue drains normally.
+- **Small choices:** 0.117.0 as the first refusing version is an assumption (only 0.116.0 and 0.117.1 were
+  inspected); a miss falls back to the refusal path. Command matching follows Claude Code: no leading whitespace,
+  case-sensitive. For the fallback (another agent), the v1 transcript keeps the local `/clear` message and Modified
+  Files were already emptied, since the refusal arrives after the prompt was sent.
+- **Tests:** unit `commands.test.ts` (command parsing, which agents refuse, refusal detection) and
+  `sessionService.test.ts` (interception without a prompt, `/reset` via `submit`, the agent's own `/clear`,
+  another agent's refusal, `copySettings`, no interception from `runStartup`, prompts waiting and a second
+  `/clear` ignored during the replacement, the queue hand-over, a steered `/clear` queued), against the mock
+  agent's new `refuseClear` scenario flag
+  (`clear-refused`, `clear-refused-other`). Integration `clearCommand.test.ts`: `/clear now fix the tests` typed in
+  the chat replaces the session (title, group, model, folder kept; old one archived and never prompted; the text
+  sent as the first prompt; chat opened), prompts sent during the replacement reach the new session after the first
+  prompt (one replacement for two `/clear`s; the old tab shows the new session), and `/reset` alone replaces it
+  without a prompt.
+
+## #160 — Registry harnesses and Manage Harnesses ✅
+
+Branch: `feature/160-registry-harnesses`. Requirements and decisions: #160, its UI comment and the decisions comment
+of 2026-12-11 (built-ins stay 3 with a Popular list: OpenCode, goose, GitHub Copilot, Gemini CLI; explicit
+`registryId`; legacy and unavailable agents at the bottom, greyed; form fields plus JSON for presets and MCP
+servers; `enabled: false`; user settings only; env values masked).
+
+- **Resolution (`src/harness/resolve.ts`):** an entry with `registryId` resolves through `resolveRegistryLaunch`
+  like a built-in (npx, then this platform's binary, then uvx) and takes the registry's name, version, description
+  and icon URL (chat tabs use it). `command` replaces the launch; `args` replace and `env` merges, as for a
+  built-in. A missing agent, no registry, or no distribution for this platform is a `launchError`, never an
+  exception. `registryId` on a built-in is warned about and ignored; a non-string one too (the entry stays custom).
+  New `HarnessDefinition.builtin` and `disabled`.
+- **Disabled harnesses:** `HarnessRegistry.getEnabled()` feeds New Session, Run With…, Import Sessions, the MCP
+  `start_session` form and delegation's `list_agents`; `SessionService.startSession` refuses a disabled harness
+  (`startBlocked`), so every start path is covered. Reconnect, Show Harnesses, the Sessions filter and the Prompt
+  Library's override tabs still list them.
+- **Manage Harnesses (`src/views/HarnessManager.ts`, webview `src/chat/webview/harnessManager.ts`):** see overview
+  §6.5. The pure parts (catalog order, legacy detection, list edits, form ↔ entry, validation) are in
+  `src/harness/harnessCatalog.ts`. The panel re-renders on every registry or settings change but keeps an open form
+  (typing is never lost). Presets are checked with `parseStartPresets`; its warnings block Save. Entry points: the
+  command `sunbeam.manageHarnesses`, the AI Sessions `…` menu (`4_harnesses`) and a gear next to New Session's
+  Harness selector. An open New Session form now follows the harness list (`NewSessionFormModel.setHarnesses`).
+- **MCP config tools:** `HarnessView.builtin` now means "one of the three" (was "not custom"), so `remove_harness`
+  removes a registry harness instead of calling it a reset.
+- **Verified (2026-12-11):** the live registry lists 47 agents; `kimi` ("Archived by Moonshot AI") and `opencode-v2`
+  ("OpenCode (legacy ID)") are the legacy ones; on darwin-aarch64 every agent has a distribution. `WebviewPanel.iconPath`
+  takes no `ThemeIcon` in the 1.106 typings, so the tab has the default icon.
+- **Small decisions (Claude):**
+  - Legacy = the name says "legacy" or the description starts with "Archived"; legacy agents can still be added.
+  - An added agent's harness id is the registry id, else the next free `-2`, `-3` …
+  - Enable removes `enabled` and drops an entry left with only its id; Save drops an entry the form emptied.
+  - Removing an added harness: its sessions stay listed and fail to reconnect ("Unknown harness") until it is
+    added again; the confirmation says so.
+  - The panel refreshes the registry when it opens (the daily cache applies); the refresh button forces a fetch.
+  - `HarnessRegistry.useRegistryForTests` pins a registry for the integration tests (no network).
+- **Review fixes (2026-12-11, 9 findings):**
+  - Panel writes run one at a time and read the user list when they run; Add checks "already added" then, so a
+    double click adds once. Reset/Remove read the entry again after the confirmation and remove it only if it is
+    still what the user confirmed, else say it changed.
+  - The rows, "Added as" and the id checks come from the **user** list (`HarnessRegistry.definitionsFor`), so a
+    workspace list no longer hides what the panel edits; the banner stays.
+  - Arguments: one field per argument, kept exactly (empty and space-padded ones too). For a built-in or registry
+    harness "Replace the default arguments" decides between `args` and none; an explicit `[]` survives.
+  - Settings `args` replace only the agent's arguments: an `npx`/`uvx` registry launch keeps `--yes <package>` /
+    `<package>` (`LaunchSpec.runnerArgCount`). This applies to the built-ins too (Codex's `args` used to drop its
+    package).
+  - `cwdPolicy` reaches a registry binary (`BinaryInstall.cwdPolicy`), and the connection takes the working folder
+    from the prepared launch spec.
+  - Create mode is a flag of its own, so a harness with the id `new` is edited, not created again.
+  - New Session: a select always shows the host's value after its options are rebuilt (the focus guard is for text
+    fields only).
+  - Registry records without a string id or name are left out (`parseRegistryDocument`, counted in `skipped` and
+    logged); malformed `npx`/`uvx`/`binary` parts are dropped.
+  - MCP servers in the form go through `parseMcpServers`: an entry sessions would leave out is a Save error.
+- **Not verified by eye:** the panel's look in Light+, Dark+ and high contrast in the Extension Development Host.
+- **Tests:** unit `harness.test.ts` (registry entries with overrides, a missing agent, no registry, no build for the
+  platform, `enabled` on every kind and its warnings), `harnessCatalog.test.ts` (catalog order and states, ids,
+  enable/remove, form round trip, emptied fields, validation) and `sessionService.test.ts` (the start guard);
+  integration `harnessManager.test.ts` (browser groups and states, Add → user setting → open New Session form,
+  Disable/Enable and the start guard, the edit form with masked env and a validation error, a custom harness,
+  Remove with a declined and an accepted confirmation, the New Session gear).
+
+## #175 — Modified Files: Source Control letters stay after a commit ✅
+
+Branch: `fix/175-stale-status-letters`. Reported by the user: after the agent's changes were committed, the Modified
+Files rows kept their letters.
+
+- **Cause:** `InfoFileDecorations.set` found a node's previous letters with `key.endsWith('sunbeam=<id>')`, but the
+  keys are `Uri.toString()` strings, which encode the query's `=` as `%3D`. Nothing was ever removed: a file that
+  became clean kept its last letter (a changed letter was overwritten), and the all-branch-changes view's letters
+  stayed after switching back. The refresh chain itself worked (Git state → `store.gitChanged` → tree → `set`).
+- **Fix:** the provider keeps the decorated URIs per node and drops exactly those before setting the new letters.
+- **Overlapping reads** (own review, P3): Modified Files reads are async and a commit fires several git changes, so an
+  older read could finish last and put back letters from before the commit. `InfoTreeProvider` numbers each node's
+  reads; only the newest sets the letters, and a read that finishes after its node was removed sets none.
+- **Removed nodes** (own review, P3): letters of deleted sessions and subagents (also those dropped by a reconnect)
+  stayed for the life of the window. On every store tree change the provider keeps only the letters (and read
+  numbers) of nodes still in the store (`InfoFileDecorations.retain`).
+- **Tests:** integration `git.test.ts`: a commit in a temporary repository clears the committed file's letter and
+  keeps the untracked one's (fails on the old code with the letter left), and switching back from the branch view
+  clears its letters. `infoPanel.test.ts` builds a provider on a stub git service whose reads the test finishes in
+  order: an older read finishing last sets nothing, removing the session drops its letters, and a read finishing
+  after the removal sets none (each check fails without its fix). No unit test: the provider needs the `vscode`
+  API.
+
+## #164 — Review cards: fix buttons, finding selection, Fix All / Fix Selected ✅
+
+Branch: `feature/164-finding-fix-buttons`. Decisions (user, 2026-12-11) recorded in #164: same layout on delegated
+reviews and same-session review answers; a checkbox in the title row, cleared once Fix Selected is sent; with one
+finding only its own fix button (no checkbox, no footer); icon-only title button, footer "Fix All" /
+"Fix Selected (N)"; plain-text reviews get neither.
+
+- **Webview** (`render.ts`): `reviewParts` renders an item's review; with ≥ 2 fixable findings it adds the
+  checkboxes and the footer. The selection is kept per item in `RenderContext.selectedFindings`, so in-place
+  re-renders (e.g. a file-existence check turning a location into a link) keep it; a new webview (the chat tab was
+  hidden, or a reload) starts empty. It is keyed by finding content (severity, title, location, occurrence among
+  identical ones), not index, so a re-parse while the answer streams cannot move a tick to another finding; keys
+  that no longer match a finding are dropped.
+- **Host answer** (own review on PR #174): the host answers every `fixFindings` with `findingsSent` (`sent`
+  true/false), before the prompt runs (`submit` lasts the whole turn). Until then the footer and checkboxes are
+  disabled (`ctx.fixPending`). The selection clears only when `sent`; a refusal (unknown index, not a review,
+  disconnected session) keeps it. A submit that fails after `sent` (the agent drops mid-call) still clears it: the
+  error shows as usual.
+- **Fingerprints** (review finding P2 on PR #174): indices alone could name another finding when the answer
+  changed between the render and the click (still streaming). `ReviewPart.key` is a fingerprint of the finding's
+  content (`findingFingerprint`: severity, title, body, path, lines; 16 base64url characters of SHA-256). `fixFinding`
+  sends it, `fixFindings` sends one per index (Fix All: one per finding, in card order), and the host
+  (`requestedFindings`) refuses the request unless every one still matches; for Fix All, a finding added since
+  refuses it too. A refusal keeps the selection (the card re-renders with the new content), so the user clicks
+  again. The webview's selection keys stay separate: they leave out the body, so a tick survives a growing body.
+- **State of removed items** (review finding P2 on PR #174): `findingControls` held closures over a review's cards,
+  so reviews removed by `/clear` or transcript trimming stayed in memory for the life of the webview.
+  `applyOrder` (also run by a snapshot, after it replaced the elements) now drops every item-keyed piece of review
+  state (`findingControls`, `selectedFindings`, `fixPending`, the test-mode answer counts) for ids no longer in the
+  chat. Test mode reports the ids still holding such state (`findingState`). `ctx.open` (booleans by
+  `<itemId>/<section>`, no DOM) is not pruned, as before.
+- **One send per gesture** (review finding P1 on PR #174): the host can answer the first click of a double click
+  before the second arrives; the button is then enabled and reads Fix All again. The footer and the per-card fix
+  button ignore clicks with `event.detail > 1`. Test mode: `testClick` takes an optional click `detail`, and every
+  test click reports the rendered state (a ticked checkbox changes nothing an update or resize would report).
+- **Message** `fixFindings` (`itemId`, optional `indices`: none = all). Validation: 1–1000 non-negative integers.
+  The host (`ChatPanels`) resolves the item's findings again (`reviewFindings`), dedupes and sorts the indices into
+  card order, refuses the whole request on an unknown index or a disconnected session, and submits
+  `fixFindingsPrompt` (queued while a turn runs). `fixFindings` is user-driven only: refused for temporary and
+  delegate chats like `fixFinding`.
+- **Prompt:** one finding → the existing "Fix this review finding:" prompt; several → "Fix these N review findings:"
+  with a numbered list, each body indented under its headline.
+- **Tests:** unit `review.test.ts` (prompt, `reviewFindings`, fingerprints and `requestedFindings`, message
+  validation); integration `review.test.ts`
+  (fix button, Fix Selected with one ticked card and the selection clearing, a double click whose first click is
+  answered before the second sending once, Fix All, an unknown index, a valid index with another finding's
+  fingerprint, a Fix All missing a finding and a stale single fix refused, a refusal on a closed session keeping
+  the selection, review state dropped after `/clear`, one-finding review without checkbox or footer, native command
+  cards) and `temporarySessions.test.ts` (delegated card controls and fix to the
+  original agent; the temporary chat's own cards have no fix actions). Test mode reports each item's `findings`
+  controls, whether they wait for the host and how many host answers the item got.
+
+## #29 — Cross-harness delegation (PR B of 2: delegation tools) 🚧
+
+Branch: `feature/29-delegation-tools` off `main` (after PR A, #171). Decisions are recorded on #29.
+
+- **Tools** (`src/mcp/delegation/delegationTools.ts`, group `delegation` on the built-in `sunbeam` server):
+  `list_agents`, `delegate`, `continue`, `get_delegate_result`, `end_delegate`. A port without VS Code API
+  (`delegationControl.ts`) keeps the rules unit-testable; `VscodeDelegation.ts` implements it on
+  `DelegateSessions`, the harness registry and the worktree code.
+- **Rules:** a session still being created, or a delegate, gets a tool error; a caller sees and drives only its own
+  delegates; unknown agent or preset, `continue` while a turn runs, and `sunbeam.delegation.maxRunning` reached
+  are tool errors. `delegate`, `continue` and `get_delegate_result` wait up to `sunbeam.delegation.waitSeconds`
+  (default 45) and then answer `state: running`, like `propose_prompt` (#158).
+- **Depth 1:** `SessionService` tells the MCP host whether the session it attaches to is a delegate (new and
+  reconnect); a delegate's server has no delegation tools, and the port refuses a delegate caller too.
+- **Settings:** `sunbeam.mcp.delegation` (default on, never in untrusted workspaces, read at every MCP request),
+  `sunbeam.delegation.waitSeconds`, `lifetime` (`turn` | `caller`), `maxRunning` (0: no limit),
+  `turnTimeoutMinutes` (0: none), wired into `DelegateSessions`.
+- **Implementation choices:**
+  - Title: the caller's `title`, else the prompt's first line (60 characters at most), then "·" and the harness name.
+  - `keepsDelegateAlive` in `list_agents` is learned from the harness's sessions in this window (an agent that
+    can neither resume nor load); `null` until one has connected.
+  - The delegate gets the caller's `additionalDirectories` too.
+  - `worktree: true`: a branch `agent/<harness>-<time>` (`-2`, `-3`… when taken) off the caller's branch (its commit
+    when detached), the folder per `sunbeam.worktrees.location`, and the caller's subfolder inside it. The record
+    keeps `createdWorktree`/`createdBranch`, so Clean Up Session Worktrees offers it. For a delegate that fails to
+    start, see the review fixes below.
+  - `get_delegate_result` after a window reload answers the persisted turn state (`interrupted`: send it again).
+  - The test API exposes the port as `delegation`.
+- **Review fixes:**
+  - Parallel `delegate` calls could all pass `sunbeam.delegation.maxRunning` (P2): a new delegate's turn is
+    registered only after its launch. `VscodeDelegation.start` checks the cap and reserves a slot before anything
+    is awaited (`runningFor` counts delegates still launching).
+  - Two worktree delegates of one harness in the same minute picked the same branch (P2): branch names are
+    reserved before `branchExists` is awaited, so a parallel call takes the next suffix.
+  - A delegate started fresh on reconnect (#152) has a new id (P3): `DelegateSessions.currentId` follows it, the
+    tools accept the old id, and a `running` answer gives the new one.
+  - The caller's subfolder in a worktree used the recorded cwd against git's physical root (P3): the cwd is
+    resolved first (a workspace opened through a symlink), and a folder the worktree lacks (untracked) falls back
+    to the worktree's root.
+  - The integration suite's teardown forgets callers and waits for their delegates instead of forgetting both (P3).
+  - A worktree delegate that failed to launch left a worktree no record owned, which Clean Up Session Worktrees
+    cannot list (P1). Like a failed New Session, the user is now asked whether to remove it (`Remove Worktree`:
+    the worktree, never forced, and its branch, still at the source tip); the tool error says what happened. A
+    delegate that started and was then closed (its caller closed meanwhile) keeps its record, so cleanup offers it.
+    The rollback moved to `WorktreeService.rollBackNew`, shared with the New Session form.
+  - A caller closed or archived while its delegate's worktree was created could still get the delegate (P1):
+    `DelegateSessions.start` took the caller's state only after the worktree existed. `VscodeDelegation` takes it
+    when the request comes in and passes it as `DelegateStart.callerConnected`; `start` refuses a caller that
+    ended since, before launching, and the worktree goes through the same confirmed rollback.
+  - `delegate` started its wait only once the launch (worktree, agent setup) was done, so a slow launch could use up
+    the calling agent's MCP timeout before it had an id (P1). The wait budget now covers the whole call. A delegate
+    still starting then is answered as `running` with `starting: true` and a `launch-N` id from a per-session
+    `LaunchTracker` (`src/mcp/delegation/launches.ts`, like prompt proposals). `get_delegate_result` waits on it
+    and then gives the delegate's own id; `continue` and `end_delegate` refuse it while starting and accept it
+    after; a launch that failed meanwhile is reported by `get_delegate_result`.
+  - Branch reservations were keyed by the checkout root, but linked worktrees of one repository have their own
+    roots and share branch names (P2). They are keyed by the repository's common git directory
+    (`WorktreeService.commonDir`), so callers in linked worktrees starting delegates in parallel get distinct
+    branches.
+  - `list_agents` reported a delegate's connection as `running` (P2): a `caller`-lifetime delegate between turns
+    showed as running, a follow-up turn still reconnecting as idle. `running` now comes from the turn tracker
+    (`DelegateSummary.turnRunning`), and `connected` reports the process separately.
+- **Tests:** `test/unit/delegationMcp.test.ts` (tool rules on a fake port; a slow or failing launch and the shared
+  wait budget; the group on the host, off at the next
+  request and never for a delegate), `test/integration/delegateSessions.test.ts` (the port with the mock agent:
+  in the caller's subfolder and in a new worktree, `keepsDelegateAlive`, `end`; parallel calls: the cap, distinct
+  branches, an untracked folder; a failed launch with the worktree kept, then removed; the caller closed during
+  worktree creation; callers in linked worktrees of one repository).
+
+## #29 — Cross-harness delegation (PR A of 2: delegate sessions) 🚧
+
+Branch: `feature/29-delegate-sessions` off `main`. Decisions are recorded on #29 (2026-12-11, two rounds). PR B adds
+the `delegation` tool group on the built-in MCP server (`list_agents`, `delegate`, `continue`,
+`get_delegate_result`, `end_delegate`), the settings (`sunbeam.mcp.delegation`, `sunbeam.delegation.waitSeconds`,
+`lifetime`, `maxRunning`, `turnTimeoutMinutes`) and the worktree flag.
+
+- **Model** (`src/model/DelegateSessions.ts`): `start` creates the delegate session (the caller's base ref; title
+  from the request) and runs its first turn after the preset's startup commands; `continue` runs a follow-up turn,
+  reconnecting first (a reconnect other than resumed/loaded fails the turn). A turn's result: state (`done`,
+  `failed`, `cancelled`), the reply (`lastReply`), stop reason, error, files whose edit count grew (relative to the
+  delegate's cwd), the cost difference of the agent's cumulative reports, and the duration. Lifetime `turn`
+  (default) closes the process after each turn when the harness can resume or load
+  (`SessionCapabilities.resume`); otherwise, and with `caller`, it stays alive. An optional turn timeout cancels
+  the turn and says which setting did it.
+- **Caller ends:** a caller that disconnects (closed, archived) cancels its delegates' running turns and closes live
+  delegates; a caller that leaves the store (deleted, forgotten) takes its delegates with it, after a running turn
+  settles. A delegate is forgotten only when a caller seen before is gone, since restore may add it first.
+- **Reload:** `restore()` marks a running turn `interrupted` and never queues delegates for reconnecting;
+  `reconnectAll` skips them. A caller that reconnects as a new session (#152) passes its delegates to the new id.
+- **Panel and chat:** see the spec update above. Delegates are also left out of drag and drop, Archive All Idle,
+  Close All, Run With… and the MCP `list_sessions` tool (so the UI control tools cannot rename or archive them).
+  `DelegateSessions` is created at activation (defaults until PR B's settings) and exposed on the test API.
+- **Fixes found on the way:**
+  - `TranscriptCache.remove` now waits for a write already in progress; before, that write could finish after the
+    delete and bring back a forgotten session's transcript file.
+  - `SessionService.close` no longer writes the record back when the session was forgotten while its process
+    stopped.
+- **Review fixes:**
+  - "Ask agent to fix" in a delegate's (or temporary session's) chat prompted it directly (P2). Findings there are
+    not fixable now, and `ChatPanel.handle` refuses messages that prompt or reconfigure a session the user does
+    not drive (`userDriven`: send, use prompt, fix finding, settings, mode, reconnect, archive): the webview is
+    untrusted. The `sunbeam.changeSetting` command refuses them too, and their chat header settings are read-only.
+  - Cancel Turn during a delegate's startup commands only ended that command; the rest and the caller's prompt still
+    ran (P2). `SessionService.onDidRequestStop` (fired by `cancel` and `close`) marks the running turn cancelled,
+    and `runStartup` takes a `shouldContinue` check. Close Session on a working delegate is reported as cancelled
+    instead of failed (P3).
+  - A delegate that never ran a prompt reconnected as a plain session (P3): `startFresh` keeps `delegate`, leaves
+    the startup commands to the runner, and `DelegateSessions` moves the turn to the new id (the result carries it).
+  - A delegate whose caller's row is hidden (archived toggle, filter) was hidden too (P3): it shows at the root now.
+  - A follow-up turn on a resumed delegate sent the caller's prompt while the `rerunOnReconnect` startup commands
+    (e.g. the Remote Control preset) still ran in the background (P1). `reconnect` takes `deferStartup`, and the
+    runner awaits those commands with its cancellation check before the prompt.
+  - A caller closed or deleted while its delegate launched left the delegate running its task (P1): the caller
+    was already disconnected when the turn began, or never seen by the cleanup. `start` now records the caller and
+    checks it again after the launch: the new delegate is closed (caller closed) or forgotten (caller gone), and
+    `start` rejects before any startup command or prompt.
+  - Ending a delegate (caller closed or deleted, `end`, turn timeout) waited for the agent to honour
+    `session/cancel` without limit (P1). `DelegateSessions` now gives it a grace period (`cancelGraceMs`, 10 s by
+    default, not a setting); then it shuts the process down and the turn settles as cancelled (the timeout keeps
+    its message). The mock agent gained `ignoreCancel` and the `delegate-stuck` scenario.
+  - Transcript cache writes of one session could overlap (P2): a second write replaced the first in `writing`, so
+    `remove` waited only for the second and the first could recreate the file; both used the same `.tmp` path.
+    Writes now form one chain per session, and `remove` and `flush` wait for all of it
+    (`test/unit/modelParts.test.ts`).
+  - A delegate reconnecting for a turn showed "working" without Cancel Turn (P2): the menu read the live ACP state.
+    The row is `active` while its turn state is `running` too, and the panel's Cancel Turn on a delegate goes
+    through `DelegateSessions.cancel`, which marks a turn cancelled before its session is connected. A turn
+    cancelled during the reconnect ends the process that just started again.
+- **Tests:** `test/unit/delegateSessions.test.ts` (mock agent: result fields, resume on `continue`, no-resume and
+  caller lifetimes, caller close and delete, timeout, reload, cancel during startup, close mid-turn, fresh start,
+  reconnect commands awaited before a follow-up, caller ending during launch, an agent that ignores the cancel,
+  cancel while reconnecting; panel helpers), a delegate header case in `test/unit/chat.test.ts`, `test/integration/delegateSessions.test.ts`
+  (tree nesting, menus, `reveal`, read-only chat, the host refusing a prompt from a delegate chat, caller close
+  cancelling a turn). New mock scenarios `delegate-edit` and `delegate-no-resume`.
 
 ## #158 — Sunbeam MCP server: drive Sunbeam from chat (PR A of 2: UI control) 🚧
 
@@ -799,8 +3461,8 @@ watcher does not run a status either. In a background test window the deleted `o
 only when git cannot run. They are listed whatever `git.untrackedChanges` says, including `"hidden"`, which now
 controls only the Source Control view (user decision). The test now checks the list right after the delete, without
 polling. Before the fix that check failed every time; the old wait passed or failed depending on focus.
-Scope: the untracked list only. The merge-base still follows the Git extension's HEAD and upstream state, which
-catches up on the next refresh (the `.git` ref change after a push).
+Scope: the untracked list only. The merge-base still followed the Git extension's HEAD and upstream state; the
+upstream now comes from git (#170).
 
 - **Gate (2026-12-10):** the Git suite passed 10 consecutive runs alone (`MOCHA_GREP="Git integration"`);
   `npm run check:full` passed (456 unit, 160 integration).
@@ -883,7 +3545,7 @@ Branch: `feature/59-image-attachments`. Requirements and decisions: #59 and its 
   before the items that show it; the same message lists keys no item shows any more (`drop`), and a snapshot resets
   the webview's image data (`reset`), so the webview holds one copy per distinct image the chat shows. A block
   without data, or of a type that is not accepted, shows a placeholder. Opening writes the image to
-  `<tmpdir>/sunbeam-images/<sha256 prefix>.<ext>` and runs `vscode.open`.
+  `<tmpdir>/sunbeam-images/<sha256 prefix>.<ext>` and runs `vscode.open` (since #145: the private folder of #187).
 - **Re-sent images (review finding, 2026-12-10):** keys used to follow block object identity, so a `tool_call_update`
   or v2 message upsert re-sending the same image got a new key, changed the item and sent the data again, and the
   webview never dropped old copies. Keys now follow the content and the webview prunes unused data; the v1 mock
@@ -893,7 +3555,7 @@ Branch: `feature/59-image-attachments`. Requirements and decisions: #59 and its 
   accepts images; the rest are dropped with a notice (`N images were not put back: …`). Capabilities survive a
   disconnect and drafts live only in memory, so the last known capability is always there.
 - **Small decisions (Claude):** paste keeps the clipboard's text when it has both text and an image (e.g. copied
-  from a browser) and attaches the image too.
+  from a browser) and attaches the image too. Replaced in #145: text only, `Shift+Cmd/Ctrl+V` for the images.
 - **Not verified by eye:** dropping from Finder or the Explorer in a real window (VS Code may need Shift held to drop
   into a webview instead of opening the file); thumbnails and inline images in Light+, Dark+ and high contrast.
 - **Tests:** unit `images.test.ts` (image blocks and capability fallback, base64 sizes, cache stripping, adapter
@@ -1075,8 +3737,8 @@ and editor tab menus.
 `npm run check:full` passed: 413 unit tests, 151 integration tests, the packaging gate (`dist/promptLibrary.js`
 325.3 KB of 512 KB) and the VSIX smoke test. Not tried by hand in the Extension Development Host.
 
-Follow-ups from the review (P3): #133 (Enter during IME composition in the editor saves; a user prompt named like a
-repository prompt is hidden; deleting the whole `.sunbeam/prompts` folder may not reload the library).
+Follow-ups from the review (P3, done): #133 (Enter during IME composition in the editor saves; a user prompt named
+like a repository prompt is hidden; deleting the whole `.sunbeam/prompts` folder may not reload the library).
 
 ## #73 — Chat: per-turn walkthrough card ✅
 
@@ -2223,7 +4885,8 @@ credit balances, spend caps) from the unstable ACP quota API.
   method table has neither; the stable v1 client does not validate the `initialize` response, so `quota` survives.
 - Real agents: none advertise `quota` yet. `claude-agent-acp` 0.115.1 only adds a `_meta.quota` token tally to
   prompt responses and reports `quota_exhausted` failures; `codex-acp` 2.13.0 has nothing. Antigravity (binary)
-  was not checked.
+  was not checked. **Update (#183, 2026-12-12):** Claude Agent 0.117.1 and Codex ACP 2.14.1 now advertise it; the
+  Account Limits row below was replaced by the Quota view and status bar items (#183).
 
 **What was built:**
 
@@ -3143,7 +5806,7 @@ Branch: `phase-5-git-and-diff-links` (#5, also closes #17).
 | --- | --- |
 | Git API typings | `src/git/vendor/git.d.ts`: vendored `extensions/git/src/api/git.d.ts` from VS Code `release/1.106` (MIT header kept), excluded from ESLint, Prettier and cspell instead of suppressing rules |
 | Merge-base (pure) | `src/git/mergeBase.ts`: `resolveMergeBase` in the §7 order (branch == baseRef → start commit; merge-base with baseRef; default branch `origin/HEAD` → `main` → `master`; start commit; HEAD) and `statusLetter` for the Git extension's `Status` enum |
-| GitService | `src/git/GitService.ts` (`VscodeGitService`): waits for the Git extension; one-time message and hidden git sections when it is missing or disabled; opens nested repositories and worktrees with `openRepository`; `isWorktreeRoot` for the store; `capture` records `baseRef`/`startCommit` at session creation; worktree-subagent bases (in memory); merge-base cache per (root, HEAD, base); branch changes = `diffWith(mergeBase)` + untracked from `git ls-files --others` (#109); branch and change events on repository state changes |
+| GitService | `src/git/GitService.ts` (`VscodeGitService`): waits for the Git extension; one-time message and hidden git sections when it is missing or disabled; opens nested repositories and worktrees with `openRepository`; `isWorktreeRoot` for the store; `capture` records `baseRef`/`startCommit` at session creation; worktree-subagent bases (in memory); merge-base cache per (root, HEAD, upstream from `git rev-parse @{upstream}` (#170), base); branch changes = `diffWith(mergeBase)` + untracked from `git ls-files --others` (#109); branch and change events on repository state changes and on branch/remote ref changes (#170) |
 | Links | `src/links/LinkService.ts`: file diff vs merge-base (empty side for added/deleted, agent's previous text outside a repository), `vscode.changes` multi-diff, Open File, Changes vs HEAD, Reveal in Explorer / Source Control, Copy Path / Relative Path / Branch Name, Markdown plans in the Markdown preview; `src/links/branchGraph.ts`: GitLens Commit Graph or built-in Source Control Graph, with "Copy Branch Name" when neither exists |
 | Info Panel | Branch row menu (Open All Changes, Open in Built-in Graph, Copy Branch Name); file row menu and inline Open File (`$(go-to-file)`); "all branch changes" view with git status letters (`src/views/FileDecorations.ts`, scoped by a URI query so Explorer and SCM are untouched), "agent" marker, toggle remembered per session, default from the new setting `sunbeam.modifiedFiles.defaultView` (`agent` \| `branch`) |
 | Tests | `test/unit/git.test.ts` (9), `test/integration/git.test.ts` (9, temporary repositories and worktrees), `test/support/gitRepo.ts`; the extension and Info Panel suites now use a real repository and worktree instead of a fake `.git` |

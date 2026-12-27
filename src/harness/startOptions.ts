@@ -12,7 +12,7 @@ interface StartupCommand {
   rerunOnReconnect: boolean;
 }
 
-interface InitialConfigOption {
+export interface InitialConfigOption {
   configId: string;
   value: string | boolean;
 }
@@ -24,6 +24,11 @@ export interface StartOptionsSpec {
   /** Merged into `_meta` of `session/new`, `session/load` and `session/resume`. */
   meta?: Record<string, unknown> | undefined;
   startupCommands: StartupCommand[];
+  /**
+   * #159, presets only: the preset's Custom list of MCP server names (user, workspace and managed servers); undefined:
+   * Default (the default set as it is when the session starts).
+   */
+  mcpServers?: readonly string[] | undefined;
 }
 
 export interface StartPreset extends StartOptionsSpec {
@@ -172,14 +177,32 @@ export function parseStartPresets(
     }
     const spec = parseStartOptions(p, at, warn, warnKept) ?? EMPTY;
     const id = p['id'].trim();
+    const mcpServers = parsePresetMcpServers(p['mcpServers'], `${at}.mcpServers`, warn);
     presets.push({
       ...spec,
+      ...(mcpServers ? { mcpServers } : {}),
       id,
       label: typeof p['label'] === 'string' && p['label'].trim() ? p['label'].trim() : id,
       description: typeof p['description'] === 'string' ? p['description'] : undefined,
     });
   });
   return presets;
+}
+
+/**
+ * #159: a preset's `mcpServers`: an array of server names is its Custom list; absent or `"default"` means Default.
+ * Anything else is reported and means Default.
+ */
+function parsePresetMcpServers(
+  raw: unknown,
+  where: string,
+  warn: (message: string) => void,
+): string[] | undefined {
+  if (raw === undefined || raw === 'default') return undefined;
+  if (Array.isArray(raw) && raw.every((n) => typeof n === 'string'))
+    return [...new Set(raw.map((n: string) => n.trim()).filter(Boolean))];
+  warn(`${where}: expected "default" or an array of MCP server names; the default set is used.`);
+  return undefined;
 }
 
 /** Presets by id: later lists replace earlier entries with the same id (settings over built-ins). */
@@ -205,19 +228,108 @@ function mergeMeta(
 }
 
 /**
+ * #222: the id of the built-in Remote Control preset that the checkbox replaced, and the only harness that had it.
+ * Sessions of that harness started with it (and no preset of that id now) still get Remote Control; other harnesses
+ * never had it, so a preset of theirs with that id that is gone now decides nothing.
+ */
+const LEGACY_REMOTE_CONTROL_PRESET = 'remote-control';
+const LEGACY_REMOTE_CONTROL_HARNESS = 'claude-agent';
+
+/** #222: a session of `harnessId` with preset `presetId` (now missing) started with the former built-in preset. */
+function legacyRemoteControl(
+  harnessId: string | undefined,
+  presetId: string | undefined,
+  preset: StartPreset | undefined,
+): boolean {
+  return (
+    !preset &&
+    harnessId === LEGACY_REMOTE_CONTROL_HARNESS &&
+    presetId === LEGACY_REMOTE_CONTROL_PRESET
+  );
+}
+
+/**
+ * #222: the record's Remote Control choice. Records come from storage (untrusted): anything but a boolean is no
+ * choice.
+ */
+export function storedRemoteControl(record: { startRemoteControl?: unknown }): boolean | undefined {
+  return typeof record.startRemoteControl === 'boolean' ? record.startRemoteControl : undefined;
+}
+
+/**
+ * #222: the Remote Control checkbox of a session's record: as chosen, or on for a session started with the former
+ * built-in preset when no preset of that id exists now (as `resolveStartOptions` decides); undefined: as the preset
+ * has it.
+ */
+export function recordRemoteControl(
+  record: { harnessId: string; startPresetId?: string | undefined; startRemoteControl?: unknown },
+  presets: readonly StartPreset[] = [],
+): boolean | undefined {
+  const preset = presets.find((p) => p.id === record.startPresetId);
+  return (
+    storedRemoteControl(record) ??
+    (legacyRemoteControl(record.harnessId, record.startPresetId, preset) ? true : undefined)
+  );
+}
+
+/** #222: `text` is the Remote Control command, with or without an argument (`/remote-control my-name`). */
+function isRemoteControlCommand(text: string, command: string): boolean {
+  return text === command || text.startsWith(`${command} `);
+}
+
+/** #222: the start options run the Remote Control command. */
+export function hasRemoteControl(options: StartOptionsSpec, command: string): boolean {
+  return options.startupCommands.some((c) => isRemoteControlCommand(c.text, command));
+}
+
+/**
+ * #222: the start options with Remote Control on or off. On: the command is added at the end (sent again after every
+ * reconnect) unless one is there already, which then stays as it is (place, argument, `rerunOnReconnect`). Off:
+ * every form of it is removed.
+ */
+export function withRemoteControl(
+  options: StartOptions,
+  command: string,
+  on: boolean,
+): StartOptions {
+  const present = hasRemoteControl(options, command);
+  if (on === present) return options;
+  return {
+    ...options,
+    startupCommands: on
+      ? [...options.startupCommands, { text: command, rerunOnReconnect: true }]
+      : options.startupCommands.filter((c) => !isRemoteControlCommand(c.text, command)),
+  };
+}
+
+/**
  * The start options of a session: harness defaults, then the preset (its config options win per `configId`, its
  * `_meta` is merged over the defaults', its commands run after the defaults'). An unknown preset id means the
- * defaults only.
+ * defaults only. `remoteControl` (#222, the New Session checkbox) turns the harness's Remote Control command on or
+ * off; undefined leaves the defaults' and preset's commands as they are.
  */
 export function resolveStartOptions(
   harness: {
+    /** For the former built-in preset (Claude Agent only). */
+    id?: string | undefined;
     startDefaults?: StartOptionsSpec | undefined;
     startPresets?: readonly StartPreset[] | undefined;
+    remoteControlCommand?: string | undefined;
   },
   presetId: string | undefined,
+  remoteControl?: boolean,
 ): StartOptions {
-  const defaults = harness.startDefaults ?? EMPTY;
   const preset = presetId ? harness.startPresets?.find((p) => p.id === presetId) : undefined;
+  const command = harness.remoteControlCommand;
+  const merged = mergeStart(harness.startDefaults ?? EMPTY, preset);
+  if (!command) return merged;
+  // A Claude Agent session started with the former built-in preset keeps Remote Control.
+  const on =
+    remoteControl ?? (legacyRemoteControl(harness.id, presetId, preset) ? true : undefined);
+  return on === undefined ? merged : withRemoteControl(merged, command, on);
+}
+
+function mergeStart(defaults: StartOptionsSpec, preset: StartPreset | undefined): StartOptions {
   if (!preset) return defaults;
   const config = new Map(defaults.configOptions.map((o) => [o.configId, o.value]));
   // An overridden option keeps its place; new ones follow (order matters: model before effort).
@@ -227,5 +339,19 @@ export function resolveStartOptions(
     configOptions: [...config].map(([configId, value]) => ({ configId, value })),
     ...(meta ? { meta } : {}),
     startupCommands: [...defaults.startupCommands, ...preset.startupCommands],
+    ...(preset.mcpServers ? { mcpServers: preset.mcpServers } : {}),
   };
+}
+
+/**
+ * #212: the start options with the settings chosen in New Session. `chosen` is the complete list of config options
+ * to start with (the form already merged the defaults and preset into it, and dropped what the chosen model does not
+ * offer), so it replaces theirs; `_meta` and startup commands stay. Undefined: the defaults and preset as they are.
+ */
+export function withChosenOptions(
+  options: StartOptions,
+  chosen: readonly InitialConfigOption[] | undefined,
+): StartOptions {
+  if (chosen === undefined) return options;
+  return { ...options, configOptions: [...chosen] };
 }

@@ -4,8 +4,25 @@
  */
 import path from 'node:path';
 import { isProposedPlanId, proposedPlan } from '../model/plans';
+import {
+  commandStatus,
+  contextDifference,
+  costDifference,
+  shortCommand,
+  walkthroughHeadline,
+} from '../chat/chatPresentation';
 import { type SessionStore } from '../model/SessionStore';
-import { type ModifiedFile, type Plan, type PlanEntry, type SessionNode } from '../model/types';
+import { lastTurnEnd } from '../model/transcriptSearch';
+import { recordStartMcpServers } from '../model/config';
+import {
+  type CommandOutcome,
+  type McpSetupSource,
+  type ModifiedFile,
+  type Plan,
+  type PlanEntry,
+  type SessionLive,
+  type SessionNode,
+} from '../model/types';
 import { truncate } from './sessionPresentation';
 
 /** Plan entry icon (§6.4): pending → circle-large-outline, in_progress → spinner, completed → green check. */
@@ -120,4 +137,161 @@ export function breadcrumb(
   title: (id: string) => string,
 ): string {
   return path.map((id) => truncate(store.get(id) ? title(id) : id, 24)).join(' › ');
+}
+
+/** A directory row in the Environment section (#203): the working directory or an additional directory. */
+export interface DirectoryRow {
+  label: string;
+  description: string;
+  tooltip: string;
+  icon: 'folder' | 'warning';
+}
+
+/**
+ * The Working Directory and additional-directory rows (#203): the path as the label; a missing folder shows a
+ * warning icon and "not found" (it replaces the old warning row above the sections).
+ */
+export function directoryRow(
+  dir: string,
+  role: 'cwd' | 'additional',
+  exists: boolean,
+): DirectoryRow {
+  const name = role === 'cwd' ? 'Working Directory' : 'Additional Directory';
+  const kind = role === 'cwd' ? '' : 'additional';
+  return {
+    label: dir,
+    description: exists ? kind : kind ? `${kind} · not found` : 'not found',
+    tooltip: exists ? `${name}: ${dir}` : `${name} not found: ${dir}`,
+    icon: exists ? 'folder' : 'warning',
+  };
+}
+
+const MCP_SOURCE_LABEL: Record<McpSetupSource, string> = {
+  'mcp.json': '.mcp.json',
+  settings: 'settings',
+  managed: 'managed',
+  harness: 'harness',
+  builtin: 'built-in',
+};
+
+/** #159: one row of Session Info's MCP Servers section. */
+export interface McpInfoRow {
+  key: string;
+  label: string;
+  description: string;
+  tooltip: string;
+  icon: 'server' | 'warning' | 'info';
+}
+
+/**
+ * #159: the MCP servers of a session (its root for a subagent): those its last setup sent, then those left out with
+ * the reason. Before the first setup in this window, its selection (Default or the Custom names) instead.
+ */
+export function mcpInfoRows(root: SessionLive): McpInfoRow[] {
+  const setup = root.mcpSetup;
+  if (!setup) {
+    const selection = recordStartMcpServers(root.record);
+    return [
+      {
+        key: 'selection',
+        label: selection === 'default' ? 'Default set' : 'Custom list',
+        description:
+          selection === 'default'
+            ? 'listed once the session connects'
+            : selection.length
+              ? selection.join(', ')
+              : 'no servers',
+        tooltip:
+          'The servers sent are listed once the session connects in this window; .mcp.json and harness servers ' +
+          'are added then too.',
+        icon: 'info',
+      },
+    ];
+  }
+  return [
+    ...setup.sent.map((s): McpInfoRow => ({
+      key: `sent/${s.name}`,
+      label: s.name,
+      description: `${s.transport} · ${MCP_SOURCE_LABEL[s.source]}`,
+      tooltip: `Sent to the agent at the last start or reconnect (${MCP_SOURCE_LABEL[s.source]}).`,
+      icon: 'server',
+    })),
+    ...setup.skipped.map((s): McpInfoRow => ({
+      key: `skipped/${s.name}`,
+      label: s.name,
+      description: 'not sent',
+      tooltip: `Not sent: ${s.reason}.`,
+      icon: 'warning',
+    })),
+  ];
+}
+
+const COMMAND_MARK: Record<CommandOutcome, string> = {
+  ok: '✓',
+  failed: '✗',
+  cancelled: '•',
+  unknown: '•',
+};
+
+/** Rows per list in the "Last turn" tooltip; the rest are counted. */
+const LAST_TURN_TOOLTIP_ROWS = 10;
+
+export interface LastTurnRow {
+  label: string;
+  /** The walkthrough headline and the cost the turn added (`—` when unknown). */
+  description: string;
+  tooltip: string;
+}
+
+function tooltipList(title: string, lines: string[]): string[] {
+  if (!lines.length) return [];
+  const more = lines.length - LAST_TURN_TOOLTIP_ROWS;
+  return [
+    '',
+    `${title}:`,
+    ...lines.slice(0, LAST_TURN_TOOLTIP_ROWS).map((l) => `  ${l}`),
+    ...(more > 0 ? [`  … and ${more} more`] : []),
+  ];
+}
+
+/**
+ * The Environment section's "Last turn" row (#114): the walkthrough (#73) of the node's latest finished turn,
+ * undefined when that turn did no work (or there is none since the last `/clear`).
+ */
+export function lastTurnRow(
+  node: SessionNode,
+  cwd: string | undefined,
+  locale?: string,
+): LastTurnRow | undefined {
+  const s = lastTurnEnd(node.transcript)?.summary;
+  if (!s) return undefined;
+  const headline = walkthroughHeadline(s);
+  const cost = costDifference(s.usageBefore, s.usageAfter, locale);
+  const context = contextDifference(s.usageBefore, s.usageAfter);
+  const rel = (p: string) => {
+    const r = cwd ? path.relative(cwd, p) : p;
+    return r === '' || r.startsWith('..') || path.isAbsolute(r) ? p : r;
+  };
+  return {
+    label: 'Last turn',
+    description: `${headline} · ${cost}`,
+    tooltip: [
+      `Last turn: ${headline}`,
+      `Cost: ${cost}`,
+      ...(context ? [`Context: ${context}`] : []),
+      ...tooltipList(
+        'Files changed',
+        s.files.map((f) => rel(f.path)),
+      ),
+      ...tooltipList(
+        'Commands',
+        s.commands.map(
+          (c) => `${COMMAND_MARK[c.outcome]} ${shortCommand(c.command)} (${commandStatus(c)})`,
+        ),
+      ),
+      ...tooltipList('Steps done', s.completedSteps),
+      '',
+      'Click to show the walkthrough in the chat.',
+    ].join('\n'),
+  };
 }

@@ -1,12 +1,15 @@
 import * as vscode from 'vscode';
+import { type ChatPanels } from '../chat/ChatPanels';
 import { type GitService } from '../git/GitService';
 import { type LinkService } from '../links/LinkService';
 import { type SessionStore } from '../model/SessionStore';
+import { lastTurnEnd, targetOf } from '../model/transcriptSearch';
 import { InfoFileDecorations } from './FileDecorations';
 import { breadcrumb } from './infoPresentation';
 import {
   INFO_OPEN_BRANCH,
   INFO_OPEN_FILE,
+  INFO_OPEN_LAST_TURN,
   INFO_OPEN_PLAN,
   InfoTreeProvider,
   type InfoElement,
@@ -23,6 +26,8 @@ export interface InfoPanelDeps {
   selection: SelectionService;
   git: GitService;
   links: LinkService;
+  /** #114: the Last turn row opens the chat at its walkthrough. */
+  chat: Pick<ChatPanels, 'open'>;
   log: vscode.LogOutputChannel;
 }
 
@@ -53,6 +58,7 @@ export class InfoPanel implements vscode.Disposable {
       (message) => {
         deps.log.warn(message);
       },
+      vscode.env.language,
     );
     this.treeView = vscode.window.createTreeView(INFO_VIEW_ID, { treeDataProvider: this.provider });
     this.disposables.push(
@@ -119,6 +125,12 @@ export class InfoPanel implements vscode.Disposable {
       links.openFileDiff(nodeId, filePath),
     );
     register(INFO_OPEN_BRANCH, (nodeId: string) => links.openBranchGraph(nodeId));
+    register(INFO_OPEN_LAST_TURN, (nodeId: string) => {
+      const node = this.deps.store.get(nodeId);
+      const end = node && lastTurnEnd(node.transcript);
+      if (node && end)
+        this.deps.chat.open(nodeId, { scrollToItem: targetOf(node.transcript, end) });
+    });
 
     // Branch row menu.
     const branchNode = (arg: InfoElement | string | undefined) =>
@@ -157,6 +169,33 @@ export class InfoPanel implements vscode.Disposable {
     for (const [id, run] of fileCommands) {
       register(id, async (arg: InfoElement | undefined) => {
         if (arg?.type === 'file') await run(arg.nodeId, arg.path);
+      });
+    }
+    // Additional-directory rows in Environment (#203); the Working Directory row uses the
+    // `sunbeam.*WorkingDirectory` commands.
+    const directoryCommands: [string, (dir: string) => Thenable<unknown>][] = [
+      [
+        'sunbeam.info.revealDirectory',
+        (dir) => vscode.commands.executeCommand('revealInExplorer', vscode.Uri.file(dir)),
+      ],
+      [
+        'sunbeam.info.openDirectoryInNewWindow',
+        (dir) =>
+          vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(dir), {
+            forceNewWindow: true,
+          }),
+      ],
+      [
+        'sunbeam.info.copyDirectoryPath',
+        async (dir) => {
+          await vscode.env.clipboard.writeText(dir);
+          vscode.window.setStatusBarMessage('Copied', 2000);
+        },
+      ],
+    ];
+    for (const [id, run] of directoryCommands) {
+      register(id, async (arg: InfoElement | undefined) => {
+        if (arg?.type === 'directory') await run(arg.path);
       });
     }
     for (const [id, show] of [

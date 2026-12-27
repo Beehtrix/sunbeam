@@ -5,6 +5,7 @@ import {
   chatItems,
   chatView,
   elicitationFields,
+  PROMPT_SUGGESTIONS_MAX,
   type ChatContext,
 } from '../../src/chat/chatPresentation';
 import { parseWebviewMessage } from '../../src/chat/webviewMessages';
@@ -35,6 +36,76 @@ function setup(): { store: SessionStore; ctx: ChatContext } {
 }
 
 suite('chat view model', () => {
+  test('session messages between a session and its subagent are marked to collapse (#260)', () => {
+    const { store, ctx } = setup();
+    store.addSession(record('other'), { connected: true });
+    const message = (id: string, from: string, to: string) => ({
+      type: 'SessionMessage' as const,
+      messageId: id,
+      senderSessionId: from,
+      recipientSessionId: to,
+      text: id,
+      chunk: false,
+    });
+    store.apply('s', [
+      { type: 'SubagentUpsert', childId: 'c', patch: { title: 'Child' } },
+      message('to-child', 's', 'c'),
+      message('from-child', 'c', 's'),
+      message('to-other', 's', 'other'),
+    ]);
+    store.apply('c', [message('from-parent', 's', 'c')]);
+    const flags = (id: string) =>
+      chatItems(ctx, store.get(id)!).flatMap((i) =>
+        i.kind === 'sessionMessage' ? [[i.text, i.subagent]] : [],
+      );
+    assert.deepEqual(flags('s'), [
+      ['to-child', true],
+      ['from-child', true],
+      ['to-other', false],
+    ]);
+    assert.deepEqual(flags('c'), [['from-parent', true]], 'in the subagent’s chat too');
+    // A restored, archived or reconnected session has no live subagent nodes: its transcript still names them.
+    store.removeSession('c');
+    assert.deepEqual(flags('s'), [
+      ['to-child', true],
+      ['from-child', true],
+      ['to-other', false],
+    ]);
+  });
+
+  test('#278 review: a session message whose sender and recipient come after its text is one collapsed card', () => {
+    const { store, ctx } = setup();
+    const msg = (messageId: string, text: string, chunk: boolean, from?: string, to?: string) => ({
+      type: 'SessionMessage' as const,
+      messageId,
+      text,
+      chunk,
+      ...(from ? { senderSessionId: from } : {}),
+      ...(to ? { recipientSessionId: to } : {}),
+    });
+    store.apply('s', [
+      { type: 'SubagentUpsert', childId: 'c', patch: { title: 'Child' } },
+      msg('m1', 'Hel', true),
+      msg('m1', 'lo', true),
+      // The sender and recipient alone, as a full message without content.
+      msg('m1', '', false, 'c', 's'),
+      // As a chunk without text, after a full message.
+      msg('m2', 'Full', false),
+      msg('m2', '', true, 's', 'c'),
+      // A later full message with text replaces it.
+      msg('m3', 'draft', false, 's', 'c'),
+      msg('m3', 'final', false),
+    ]);
+    const cards = chatItems(ctx, store.get('s')!).flatMap((i) =>
+      i.kind === 'sessionMessage' ? [[i.text, i.direction, i.otherTitle, i.subagent]] : [],
+    );
+    assert.deepEqual(cards, [
+      ['Hello', 'from', 'Child', true],
+      ['Full', 'to', 'Child', true],
+      ['final', 'to', 'Child', true],
+    ]);
+  });
+
   test('messages, tool calls with diff / terminal / locations, plans, subagents, stop reasons', () => {
     const { store, ctx } = setup();
     store.apply('s', [
@@ -214,7 +285,39 @@ suite('chat view model', () => {
     assert.match(off.composer.disabledReason ?? '', /Disconnected/);
   });
 
-  test('Steer is offered while a turn runs and the agent can steer; steered prompts are tagged (#84)', () => {
+  test('a delegate (#29): read-only with a caller banner, and no reconnect banner between turns', () => {
+    const { store, ctx } = setup();
+    store.addSession(
+      {
+        ...record('d'),
+        titleOverride: 'Fix parser · Codex',
+        delegate: { callerId: 's', turn: { state: 'done', startedAt: '2026-12-11T10:00:00.000Z' } },
+      },
+      { connected: false },
+    );
+    const view = chatView(ctx, store.get('d')!);
+    assert.equal(view.composer.visible, false, 'only the caller prompts a delegate');
+    assert.deepEqual(view.header.delegateOf, {
+      callerId: 's',
+      callerTitle: 'repo',
+      state: 'finished',
+    });
+    assert.equal(view.header.connection, undefined);
+    store.setConnected('d', true);
+    const live = chatView(ctx, store.get('d')!);
+    assert.ok(
+      live.header.settings.every((x) => !x.editable),
+      'settings are read-only',
+    );
+    assert.equal(live.composer.canCycleMode, false);
+    store.removeSession('s');
+    assert.equal(
+      chatView(ctx, store.get('d')!).header.delegateOf?.callerTitle,
+      'a removed session',
+    );
+  });
+
+  test('Steer is offered while a turn runs and the agent can steer; steered prompts are tagged (#84), generated ones named (#231)', () => {
     const { store, ctx } = setup();
     const node = store.getSession('s')!;
     assert.equal(chatView(ctx, node).composer.canSteer, false, 'idle');
@@ -231,13 +334,15 @@ suite('chat view model', () => {
     store.apply('s', [
       { type: 'MessageUpsert', role: 'user', messageId: 'u1', text: 'go' },
       { type: 'MessageUpsert', role: 'user', messageId: 'u2', text: 'only v2', steered: true },
+      { type: 'MessageUpsert', role: 'user', messageId: 'u3', text: 'long', title: 'Review' },
     ]);
     const users = chatItems(ctx, node).flatMap((i) =>
-      i.kind === 'user' ? [[i.text, i.steered === true]] : [],
+      i.kind === 'user' ? [[i.text, i.steered === true, i.title]] : [],
     );
     assert.deepEqual(users, [
-      ['go', false],
-      ['only v2', true],
+      ['go', false, undefined],
+      ['only v2', true, undefined],
+      ['long', false, 'Review'],
     ]);
   });
 
@@ -273,7 +378,7 @@ suite('chat view model', () => {
     assert.equal(store.takeRestoredDraft('s')?.text, 'later');
   });
 
-  test('header settings (#37): model, thought level, mode; editable only when connected', () => {
+  test('header settings (#37, #88): model, thought level, mode, speed; editable only when connected', () => {
     const { store, ctx } = setup();
     assert.deepEqual(chatView(ctx, store.get('s')!).header.settings, [], 'none exposed');
     store.apply('s', [
@@ -323,6 +428,7 @@ suite('chat view model', () => {
         editable: true,
       },
       { optionId: 'mode', label: 'Mode', short: 'Mode', value: 'Plan', editable: true },
+      { optionId: 'fast', label: 'Speed', short: 'Speed', value: 'Off', editable: true },
     ]);
     assert.equal(top.subtitle, 'Mock Harness', 'the model is in the settings, not the subtitle');
     const child = chatView(ctx, store.get('c')!).header;
@@ -332,6 +438,54 @@ suite('chat view model', () => {
     assert.ok(
       chatView(ctx, store.get('s')!).header.settings.every((x) => !x.editable),
       'read-only while disconnected',
+    );
+  });
+
+  test('thoughts (#293): live while the latest drawn item of a running turn, then done', () => {
+    const { store, ctx } = setup();
+    const thought = () => {
+      const item = chatItems(ctx, store.get('s')!).find((i) => i.kind === 'thought');
+      return item?.kind === 'thought'
+        ? { label: item.label, streaming: item.streaming }
+        : undefined;
+    };
+    store.setPromptInFlight('s', true);
+    store.apply('s', [
+      { type: 'MessageChunk', role: 'thought', messageId: 't', text: 'First. Second' },
+    ]);
+    assert.deepEqual(thought(), { label: 'First.', streaming: true });
+    // An unrecognized update is drawn as nothing: the thought goes on (#293 review).
+    store.apply('s', [{ type: 'Unknown', variant: '_vendor_update', raw: {} }]);
+    assert.equal(thought()?.streaming, true, 'not ended by an unknown update');
+    store.apply('s', [{ type: 'MessageChunk', role: 'agent', messageId: 'a', text: 'Answer' }]);
+    assert.equal(thought()?.streaming, false, 'ended by the answer');
+    assert.match(thought()?.label ?? '', /^Thought for \d+s$/);
+  });
+
+  test('prompt suggestions (#88): idle and connected top-level sessions only', () => {
+    const { store, ctx } = setup();
+    const chips = (id = 's') => chatView(ctx, store.get(id)!).composer.promptSuggestions;
+    assert.deepEqual(chips(), [], 'none reported');
+    store.apply('s', [
+      { type: 'PromptSuggestionsReplaced', suggestions: ['Run the tests', 'Commit'] },
+      { type: 'SubagentUpsert', childId: 'c', patch: { title: 'Child' } },
+    ]);
+    store.apply('c', [{ type: 'PromptSuggestionsReplaced', suggestions: ['child'] }]);
+    assert.deepEqual(chips(), ['Run the tests', 'Commit']);
+    assert.deepEqual(chips('c'), [], 'a subagent has no composer');
+    store.setConnected('s', false);
+    assert.deepEqual(chips(), [], 'not while disconnected');
+    store.setConnected('s', true);
+    store.apply('s', [{ type: 'PromptSuggestionsReplaced', suggestions: ['again'] }]);
+    store.setPromptInFlight('s', true);
+    assert.deepEqual(chips(), [], 'a running turn clears them');
+    store.setPromptInFlight('s', false);
+    const many = Array.from({ length: PROMPT_SUGGESTIONS_MAX + 3 }, (_, i) => `s${String(i)}`);
+    store.apply('s', [{ type: 'PromptSuggestionsReplaced', suggestions: many }]);
+    assert.deepEqual(
+      chips(),
+      many.slice(0, PROMPT_SUGGESTIONS_MAX),
+      'the first ones only (#88 review)',
     );
   });
 
@@ -408,6 +562,12 @@ suite('chat webview messages (untrusted input)', () => {
       id: 'q1',
     });
     assert.equal(parseWebviewMessage({ type: 'removeQueued', id: 2 }), undefined);
+    // #180: the Reset button carries the composer's draft.
+    assert.deepEqual(parseWebviewMessage({ type: 'resetSession', draft: 'keep me' }), {
+      type: 'resetSession',
+      draft: 'keep me',
+    });
+    assert.equal(parseWebviewMessage({ type: 'resetSession' }), undefined);
     assert.equal(parseWebviewMessage({ type: 'openDiff', toolCallId: 'c', index: 1.5 }), undefined);
     assert.deepEqual(parseWebviewMessage({ type: 'changeSetting', optionId: 'model' }), {
       type: 'changeSetting',

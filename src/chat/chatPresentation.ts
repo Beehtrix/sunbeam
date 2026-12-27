@@ -6,8 +6,8 @@
 import path from 'node:path';
 import { getConfig, modelLabel, nextMode, resolvedLabel } from '../model/config';
 import { turnActive } from '../model/stateDeriver';
-import { settingsCommandArgument } from '../model/commands';
-import { clearedFrom, findTarget, type TranscriptTarget } from '../model/transcriptSearch';
+import { clearedFrom, settingsCommandArgument } from '../model/commands';
+import { findTarget, type TranscriptTarget } from '../model/transcriptSearch';
 import { type SessionStore } from '../model/SessionStore';
 import {
   type ElicitationAnswer,
@@ -18,6 +18,8 @@ import {
   type SessionNode,
   type TemporaryInfo,
   temporaryOf,
+  delegateOf,
+  userDriven,
   type TerminalState,
   type ToolCall,
   type TranscriptItem,
@@ -35,21 +37,39 @@ import {
   sessionTitle,
   statusOf,
 } from '../views/sessionPresentation';
+import { delegateTurnLabel } from '../views/delegatePresentation';
 import { base64Bytes } from '../model/images';
+import { fileOffset } from '../model/adapters/common';
+import {
+  DEFAULT_INLINE_LIMIT_MB,
+  fileCard,
+  fileSource,
+  fileSourceRef,
+  isFileBlock,
+  type FileFacts,
+  type FileSource,
+  PREVIEW_CHAT_MAX_CHARS,
+  PREVIEW_ITEM_MAX_CHARS,
+  PreviewBudget,
+} from './fileCards';
 import { type ImageRegistry } from './imageRegistry';
 import { unifiedDiff } from './lineDiff';
 import { commandSegments, shellCommand, shellDescription, shellTitle } from './shellCommand';
 import { isReviewPrompt } from './reviewCommands';
-import { parseReview, type ReviewFinding } from './reviewFindings';
+import { thoughtLabel } from './thinking';
+import { findingFingerprint, parseReview, type ReviewFinding } from './reviewFindings';
 import {
   type ChatItem,
   type ChatLocation,
   type ChatView,
+  type CommitteeButton,
   type ComposerPrompt,
   type ConnectionBanner,
   type ElicitationFieldView,
+  type FileCardView,
   type HeaderSetting,
   type ImageView,
+  type MessageFile,
   type ReviewPart,
   type TitlePart,
   type ToolBlock,
@@ -84,10 +104,18 @@ export interface ChatContext {
    * (the host checks asynchronously and re-renders). Without it, titles have no file links.
    */
   fileExists?: FileExists | undefined;
-  /** The Prompt Library prompts the composer offers after `//` (#131). */
-  prompts?: (() => ComposerPrompt[]) | undefined;
+  /** The Prompt Library prompts the composer offers after `//` (#131) in session `sessionId`. */
+  prompts?: ((sessionId: string) => ComposerPrompt[]) | undefined;
+  /** #248: the Review Branch Committee button of session `sessionId`; without it, disabled. */
+  committee?: ((sessionId: string) => CommitteeButton) | undefined;
   /** Keys for image data (#59); without it, images show as placeholders. */
   images?: ImageRegistry | undefined;
+  /** File sizes, existence and thumbnails for file cards (#187); without it, cards show what the block says. */
+  fileFacts?: FileFacts | undefined;
+  /** `sunbeam.chat.inlineContentLimit` in MB (#187). */
+  inlineLimitMb?: number | undefined;
+  /** A remote window (`vscode.env.remoteName`, #189 review): no Open in Default App. */
+  remote?: boolean | undefined;
 }
 
 /** See `ChatContext.fileExists`; `roots` are the session's absolute roots (for the symlink check). */
@@ -137,6 +165,16 @@ function isImageBlock(block: unknown): block is Record<string, unknown> {
   return isRecord(block) && block['type'] === 'image';
 }
 
+/**
+ * The chip label of a user message's attachment: its title, name or URI; blocks without one (an ACP `audio` block
+ * replayed from history, #188 review) by their type, `[audio]`, as their text used to read.
+ */
+function attachmentLabel(a: unknown): string {
+  if (!isRecord(a)) return '';
+  const res = isRecord(a['resource']) ? a['resource'] : undefined;
+  return text(a['title'], a['name'], a['uri'], res?.['uri']) || `[${text(a['type'], 'file')}]`;
+}
+
 /** An ACP image block for the chat (#59): its data by key, or a placeholder (cached blocks keep `bytes`). */
 function imageView(ctx: ChatContext, block: Record<string, unknown>): ImageView {
   const key = ctx.images?.key(block);
@@ -154,13 +192,142 @@ function imageView(ctx: ChatContext, block: Record<string, unknown>): ImageView 
   };
 }
 
-/** The images among a message's attachments (#59). */
+/**
+ * The images among a message's attachments (#59) that have no place in the text: a user's attachments, and agent
+ * images cached before #187. Agent images with an offset are file cards (`messageFiles`).
+ */
 function messageImages(
   ctx: ChatContext,
   attachments: unknown[] | undefined,
+  all = false,
 ): ImageView[] | undefined {
-  const images = (attachments ?? []).filter(isImageBlock).map((b) => imageView(ctx, b));
+  const images = (attachments ?? [])
+    .filter(isImageBlock)
+    .filter((b) => all || fileOffset(b) === undefined)
+    .map((b) => imageView(ctx, b));
   return images.length ? images : undefined;
+}
+
+/** The inline limit in bytes of base64 (#187). */
+function inlineLimitBytes(ctx: ChatContext): number {
+  const mb = ctx.inlineLimitMb;
+  return Math.round((mb !== undefined && mb > 0 ? mb : DEFAULT_INLINE_LIMIT_MB) * 1024 * 1024);
+}
+
+/**
+ * The card of a file block (#187); `send_file` cards show their content inline (#241), their texts taken from
+ * `budget`.
+ */
+function cardOf(
+  ctx: ChatContext,
+  roots: Roots,
+  source: FileSource,
+  index: number,
+  budget?: PreviewBudget,
+): FileCardView {
+  return fileCard(
+    {
+      roots: rootList(roots),
+      limitBytes: inlineLimitBytes(ctx),
+      images: ctx.images,
+      facts: ctx.fileFacts,
+      ...(budget ? { preview: true, budget } : {}),
+      ...(ctx.remote ? { remote: true } : {}),
+    },
+    source,
+    index,
+  );
+}
+
+/** The file blocks of a message that have a place in its text (#187), in card order. */
+function messageFileBlocks(
+  attachments: unknown[] | undefined,
+): { at: number; source: FileSource }[] {
+  const out: { at: number; source: FileSource }[] = [];
+  for (const a of attachments ?? []) {
+    const at = fileOffset(a);
+    const source = at === undefined ? undefined : fileSource(a);
+    if (at !== undefined && source) out.push({ at, source });
+  }
+  return out;
+}
+
+/** A message's file cards at their place in its text (#187). */
+function messageFiles(
+  ctx: ChatContext,
+  roots: Roots,
+  attachments: unknown[] | undefined,
+): MessageFile[] | undefined {
+  const files = messageFileBlocks(attachments).map((f, i) => ({
+    at: f.at,
+    card: cardOf(ctx, roots, f.source, i),
+  }));
+  return files.length ? files : undefined;
+}
+
+/** The file blocks of a tool call's content (#187), in card order. */
+function toolFileBlocks(tc: ToolCall): FileSource[] {
+  return tc.content.flatMap((raw) => {
+    const inner = isRecord(raw) && raw['type'] === 'content' ? raw['content'] : undefined;
+    const source = isFileBlock(inner) ? fileSource(inner) : undefined;
+    return source ? [source] : [];
+  });
+}
+
+/** The sources of the files a `send_file` item shows (#187). */
+function sentFileBlocks(files: unknown): FileSource[] {
+  // Cached items are read back unchecked.
+  if (!Array.isArray(files)) return [];
+  return files.flatMap((f: unknown) => {
+    const source = fileSource(f);
+    return source ? [source] : [];
+  });
+}
+
+/**
+ * The file behind card `index` of chat item `itemId` (#187), for its actions, with the session's roots. The webview
+ * is untrusted: callers re-check paths against the roots before reading or opening them.
+ *
+ * `ref` is what the card showed (`fileSourceRef`, #210): `'changed'` if the card now resolves to something else or is
+ * gone (a `tool_call_update` or message update replaced or removed it after it was shown); undefined if the item is
+ * gone. `confirmKey` remembers a yes to opening a file outside the session's folders: per item and path, so a
+ * replaced card asks again.
+ */
+export function fileCardSource(
+  ctx: ChatContext,
+  node: SessionNode,
+  itemId: string,
+  index: number,
+  ref: string,
+): { source: FileSource; roots: string[]; confirmKey: string } | 'changed' | undefined {
+  const roots = rootList(ctx.store.effectiveRoots(node.id));
+  for (const t of node.transcript) {
+    if (idOf(t) !== itemId) continue;
+    let sources: FileSource[] = [];
+    if (t.kind === 'message') sources = messageFileBlocks(t.attachments).map((f) => f.source);
+    else if (t.kind === 'files') sources = sentFileBlocks(t.files);
+    else if (t.kind === 'toolCall') {
+      const tc = node.toolCalls.get(t.toolCallId);
+      sources = tc ? toolFileBlocks(tc) : [];
+    }
+    const source = sources[index];
+    // The item is still there but the card is gone: an update removed it after it was shown.
+    if (!source) return 'changed';
+    const now = fileSourceRef(source);
+    return now === ref ? { source, roots, confirmKey: `${itemId}/${now}` } : 'changed';
+  }
+  return undefined;
+}
+
+/** Thumbnail image keys of file cards (#187) and their HTML previews' images (#243). */
+function cardImageKeys(cards: readonly (FileCardView | undefined)[]): string[] {
+  return cards.flatMap((c) => [
+    ...(c?.image?.key ? [c.image.key] : []),
+    // Inline audio (#188) takes the same path.
+    ...(c?.audio?.key ? [c.audio.key] : []),
+    // An HTML preview's local images (#243).
+    ...Object.values(c?.htmlImages ?? {}),
+  ]);
 }
 
 /** Image keys the items show (#59), so their data can be sent first. */
@@ -171,32 +338,27 @@ export function chatImageKeys(items: readonly ChatItem[]): string[] {
   };
   for (const item of items) {
     if (item.kind === 'user' || item.kind === 'agent' || item.kind === 'thought') add(item.images);
-    else if (item.kind === 'tool') add(item.blocks.filter((b) => b.type === 'image'));
+    if (item.kind === 'agent' || item.kind === 'thought')
+      keys.push(...cardImageKeys((item.files ?? []).map((f) => f.card)));
+    else if (item.kind === 'files') keys.push(...cardImageKeys(item.files));
+    else if (item.kind === 'tool') {
+      add(item.blocks.filter((b) => b.type === 'image'));
+      keys.push(...cardImageKeys(item.blocks.map((b) => (b.type === 'file' ? b.card : undefined))));
+    }
   }
   return keys;
 }
 
-/** Markdown for one ACP content block (text, resource link, embedded resource); images by key (#59). */
-function blockText(ctx: ChatContext, block: unknown): ToolBlock {
+/**
+ * One ACP content block of a tool call: text as Markdown; images, audio (#188), resource links and embedded resources
+ * as file cards (#187). `fileIndex`: the block's position among the call's file cards.
+ */
+function blockText(ctx: ChatContext, roots: Roots, block: unknown, fileIndex: number): ToolBlock {
   if (!isRecord(block)) return { type: 'other', text: String(block) };
-  switch (block['type']) {
-    case 'text':
-      return { type: 'markdown', text: text(block['text']) };
-    case 'image':
-      return { type: 'image', ...imageView(ctx, block) };
-    case 'resource_link': {
-      const name = text(block['title'], block['name'], block['uri']);
-      return { type: 'markdown', text: `📎 ${name}` };
-    }
-    case 'resource': {
-      const res = block['resource'];
-      const body = isRecord(res) ? text(res['text']) : '';
-      const uri = isRecord(res) ? text(res['uri']) : '';
-      return { type: 'markdown', text: `📎 ${uri}\n\n\`\`\`\n${body}\n\`\`\`` };
-    }
-    default:
-      return { type: 'other', text: `[${text(block['type'])}]` };
-  }
+  if (block['type'] === 'text') return { type: 'markdown', text: text(block['text']) };
+  const source = fileSource(block);
+  if (source) return { type: 'file', card: cardOf(ctx, roots, source, fileIndex) };
+  return { type: 'other', text: `[${text(block['type'])}]` };
 }
 
 function capLines(lines: string[]): string[] {
@@ -230,9 +392,11 @@ function toolBlocks(
   store: SessionStore,
   node: SessionNode,
   tc: ToolCall,
-  cwd: string | undefined,
+  roots: Roots,
 ): ToolBlock[] {
+  const cwd = roots?.cwd;
   const blocks: ToolBlock[] = [];
+  let fileIndex = 0;
   // A shell command (#112): the command as code first; the description is the title, so its echo as a text
   // block (Claude Agent) is dropped.
   const command = shellCommand(tc);
@@ -259,7 +423,11 @@ function toolBlocks(
           text(raw['content']['text']).trim() === description
         )
           return;
-        blocks.push(blockText(ctx, raw['content']));
+        {
+          const block = blockText(ctx, roots, raw['content'], fileIndex);
+          if (block.type === 'file') fileIndex++;
+          blocks.push(block);
+        }
         return;
       case 'diff': {
         if (typeof raw['path'] === 'string') {
@@ -450,6 +618,7 @@ function reviewParts(
     return {
       kind: 'finding',
       index: index++,
+      key: findingFingerprint(f),
       severity: f.severity,
       level: f.level,
       title: f.title,
@@ -472,6 +641,17 @@ export function reviewFinding(
   index: number,
 ): { finding: ReviewFinding; path?: string | undefined; roots: string[] } | undefined {
   const roots = ctx.store.effectiveRoots(node.id);
+  const finding = reviewFindings(node, itemId)?.[index];
+  if (!finding) return undefined;
+  const abs = findingPath(roots, finding.path);
+  return { finding, ...(abs ? { path: abs } : {}), roots: rootList(roots) };
+}
+
+/**
+ * Every finding of agent item `itemId`, in card order (#164: Fix All / Fix Selected); undefined unless the item
+ * answers a review prompt (or is a finished delegated review) and has findings.
+ */
+export function reviewFindings(node: SessionNode, itemId: string): ReviewFinding[] | undefined {
   let inReview = false;
   for (const t of node.transcript.slice(clearedFrom(node.transcript))) {
     // A review run on a temporary session (#134): its answer is on the card.
@@ -482,12 +662,7 @@ export function reviewFinding(
     const answer =
       t.kind === 'delegation' ? t.reply : t.role === 'agent' && inReview ? t.text : undefined;
     if (answer === undefined) return undefined;
-    const finding = parseReview(answer)?.flatMap((s) => (s.kind === 'finding' ? [s.finding] : []))[
-      index
-    ];
-    if (!finding) return undefined;
-    const abs = findingPath(roots, finding.path);
-    return { finding, ...(abs ? { path: abs } : {}), roots: rootList(roots) };
+    return parseReview(answer)?.flatMap((s) => (s.kind === 'finding' ? [s.finding] : []));
   }
   return undefined;
 }
@@ -723,6 +898,8 @@ export function chatItemIdOf(node: SessionNode, target: TranscriptTarget): strin
   const found = findTarget(node.transcript, target);
   if (!found || (found.kind === 'toolCall' && !node.toolCalls.has(found.toolCallId)))
     return undefined;
+  // A turn end with a walkthrough stands for its card (#114: the Session Info "Last turn" row).
+  if (found.kind === 'turnEnd' && found.summary) return `${idOf(found)}w`;
   return idOf(found);
 }
 
@@ -742,26 +919,48 @@ export function chatItems(ctx: ChatContext, node: SessionNode): ChatItem[] {
   const toolItemIds = new Map<string, string>();
   /** The answer to a review prompt is parsed for findings (#82). */
   let inReview = false;
+  // `send_file` cards newest first (#241 review): the newest previews get the chat's budget, before anything is read.
+  const sentCards = new Map<TranscriptItem, FileCardView[]>();
+  const chatBudget = new PreviewBudget(PREVIEW_CHAT_MAX_CHARS);
+  for (let i = transcript.length - 1; i >= 0; i--) {
+    const t = transcript[i];
+    if (t?.kind !== 'files') continue;
+    const budget = new PreviewBudget(PREVIEW_ITEM_MAX_CHARS, chatBudget);
+    sentCards.set(
+      t,
+      sentFileBlocks(t.files).map((f, index) => cardOf(ctx, roots, f, index, budget)),
+    );
+  }
+  // #260: this node's subagents, from its own transcript too: a restored, archived or reconnected session has no
+  // live subagent nodes, but keeps their announcements (and walkthroughs) in its transcript.
+  const childIds = new Set(node.children);
+  for (const t of node.transcript) {
+    if (t.kind === 'subagent') childIds.add(t.childId);
+    else if (t.kind === 'turnEnd') for (const c of t.summary?.subagents ?? []) childIds.add(c);
+  }
+  // #293: a thought is still being written while it is the latest item of a running turn that the chat draws: an
+  // unrecognized update arriving mid-thought (an `unknown` item, drawn as nothing) does not end it.
+  const latest = turnActive(node) ? transcript.findLast((t) => t.kind !== 'unknown') : undefined;
   for (const t of transcript) {
     const id = idOf(t);
     switch (t.kind) {
       case 'message': {
         if (t.role === 'user') inReview = isReviewPrompt(t.text);
-        const images = messageImages(ctx, t.attachments);
+        const images = messageImages(ctx, t.attachments, t.role === 'user');
+        const files = t.role === 'user' ? undefined : messageFiles(ctx, roots, t.attachments);
         if (t.role === 'user')
           items.push({
             id,
             kind: 'user',
             text: t.text,
-            attachments: (t.attachments ?? [])
-              .filter((a) => !isImageBlock(a))
-              .map((a) => (isRecord(a) ? text(a['title'], a['name'], a['uri']) : '')),
+            attachments: (t.attachments ?? []).filter((a) => !isImageBlock(a)).map(attachmentLabel),
             ...(images ? { images } : {}),
             ...(t.steered ? { steered: true } : {}),
+            ...(t.title ? { title: t.title } : {}),
           });
         else if (t.role === 'agent') {
           const review = inReview
-            ? reviewParts(ctx, roots, t.text, node.kind === 'session')
+            ? reviewParts(ctx, roots, t.text, node.kind === 'session' && userDriven(node.record))
             : undefined;
           items.push({
             id,
@@ -769,8 +968,18 @@ export function chatItems(ctx: ChatContext, node: SessionNode): ChatItem[] {
             text: t.text,
             ...(review ? { review } : {}),
             ...(images ? { images } : {}),
+            ...(files ? { files } : {}),
           });
-        } else items.push({ id, kind: 'thought', text: t.text, ...(images ? { images } : {}) });
+        } else
+          items.push({
+            id,
+            kind: 'thought',
+            text: t.text,
+            label: thoughtLabel(t.text, t === latest, t.startedAt, t.endedAt),
+            streaming: t === latest,
+            ...(images ? { images } : {}),
+            ...(files ? { files } : {}),
+          });
         break;
       }
       case 'toolCall': {
@@ -787,7 +996,7 @@ export function chatItems(ctx: ChatContext, node: SessionNode): ChatItem[] {
           ...(parts ? { titleParts: parts } : {}),
           toolKind: tc.kind ?? 'other',
           status: tc.status ?? 'pending',
-          blocks: toolBlocks(ctx, store, node, tc, cwd),
+          blocks: toolBlocks(ctx, store, node, tc, roots),
           locations: locations(tc, cwd),
           canCancel: tc.canCancel === true,
         });
@@ -837,6 +1046,9 @@ export function chatItems(ctx: ChatContext, node: SessionNode): ChatItem[] {
           otherId,
           otherTitle: otherId ? nodeTitle(store, otherId) : 'unknown session',
           text: t.text,
+          subagent:
+            (otherId !== undefined && childIds.has(otherId)) ||
+            (node.kind === 'subagent' && otherId === node.parentId),
         });
         break;
       }
@@ -881,6 +1093,14 @@ export function chatItems(ctx: ChatContext, node: SessionNode): ChatItem[] {
         if (interaction) items.push(interactionItem(node, interaction, id));
         break;
       }
+      case 'files':
+        items.push({
+          id,
+          kind: 'files',
+          ...(t.caption ? { caption: t.caption } : {}),
+          files: sentCards.get(t) ?? [],
+        });
+        break;
       case 'divider':
         items.push({ id, kind: 'divider', label: t.label });
         break;
@@ -900,7 +1120,7 @@ function plural(n: number, one: string, many = `${one}s`): string {
 }
 
 /** A command's first line, cut to fit a row. */
-function shortCommand(command: string): string {
+export function shortCommand(command: string): string {
   const lines = command.trim().split('\n');
   const first = lines[0] ?? '';
   return first.length > MAX_COMMAND || lines.length > 1
@@ -908,7 +1128,8 @@ function shortCommand(command: string): string {
     : first;
 }
 
-function commandStatus(c: TurnCommand): string {
+/** How a command ended, e.g. `exit 1`, `killed (SIGTERM)`, `done`. */
+export function commandStatus(c: TurnCommand): string {
   if (c.signal) return `killed (${c.signal})`;
   if (typeof c.exitCode === 'number') return `exit ${c.exitCode}`;
   switch (c.outcome) {
@@ -948,15 +1169,13 @@ export function contextDifference(
   return `${now} (${d === 0 ? '±0' : `${d < 0 ? '−' : '+'}${formatTokens(Math.abs(d))}`})`;
 }
 
-function walkthroughItem(
-  ctx: ChatContext,
-  id: string,
-  s: TurnSummary,
-  cwd: string | undefined,
-  toolItemIds: ReadonlyMap<string, string>,
-): ChatItem {
+/**
+ * What a turn did, in one line (#73): changed files, commands (with failures) and completed steps; also the Session
+ * Info "Last turn" row (#114).
+ */
+export function walkthroughHeadline(s: TurnSummary): string {
   const failed = s.commands.filter((c) => c.outcome === 'failed').length;
-  const headline = [
+  return [
     s.files.length ? `${plural(s.files.length, 'file')} changed` : '',
     s.commands.length
       ? `${plural(s.commands.length, 'command')}${failed ? ` (${failed} failed)` : ''}`
@@ -965,6 +1184,16 @@ function walkthroughItem(
   ]
     .filter(Boolean)
     .join(' · ');
+}
+
+function walkthroughItem(
+  ctx: ChatContext,
+  id: string,
+  s: TurnSummary,
+  cwd: string | undefined,
+  toolItemIds: ReadonlyMap<string, string>,
+): ChatItem {
+  const headline = walkthroughHeadline(s);
   const context = contextDifference(s.usageBefore, s.usageAfter);
   const subagents = s.subagents.map((childId) => ({
     childId,
@@ -1060,11 +1289,12 @@ function connectionBanner(node: SessionLive): ConnectionBanner | undefined {
   }
 }
 
-/** Header settings (#37), in the Sessions panel's order: Model, Thought Level, Mode. */
+/** Header settings (#37), in the Sessions panel's order: Model, Thought Level, Mode, then Speed (#88). */
 const HEADER_SETTINGS = [
   ['model', 'Model', 'Model'],
   ['thought_level', 'Thought Level', 'Thought'],
   ['mode', 'Mode', 'Mode'],
+  ['speed', 'Speed', 'Speed'],
 ] as const;
 
 function headerSettings(node: SessionNode, editable: boolean): HeaderSetting[] {
@@ -1093,12 +1323,17 @@ function temporaryBanner(
 
 /** Why a session's composer is disabled (disconnected, reconnecting, read-only); undefined when it is enabled. */
 export function composerDisabledReason(session: SessionLive): string | undefined {
+  // #180: what is typed meanwhile would be lost with the tab, which shows the new session next.
+  if (session.replacing) return 'Starting a new session in place of this one…';
   if (session.connected) return undefined;
   if (session.issue?.kind === 'reconnecting') return 'Reconnecting…';
   if (session.issue?.kind === 'cannotReconnect')
     return 'Read-only: this agent cannot resume sessions. Start a New Session to chat.';
   return 'Disconnected — reconnect to continue this session.';
 }
+
+/** The most prompt suggestions the composer shows (#88 review): the agent's first ones; more could crowd it out. */
+export const PROMPT_SUGGESTIONS_MAX = 6;
 
 /** Header, composer and pending cards of a node's chat; the host adds the settings (`showToolCalls`, `showWalkthroughs`, `showPlans`). */
 export function chatView(
@@ -1110,7 +1345,11 @@ export function chatView(
   const root = store.rootOf(node.id);
   const harness = root ? harnessName(root, ctx.harnessDisplayName(root.record.harnessId)) : '';
   const connected = root?.connected === true;
-  const settings = headerSettings(node, connected && node.kind === 'session');
+  // Temporary and delegate sessions (#134, #29) keep the settings they were started with.
+  const settings = headerSettings(
+    node,
+    connected && node.kind === 'session' && userDriven(node.record),
+  );
   // The model is in the settings when the node exposes one; a subagent without its own shows its parent's.
   const model = settings.some((s) => s.label === 'Model')
     ? undefined
@@ -1121,6 +1360,8 @@ export function chatView(
   const running = turnActive(node);
   const isSession = node.kind === 'session';
   const temporary = node.kind === 'session' ? temporaryOf(node.record) : undefined;
+  const delegate = node.kind === 'session' ? delegateOf(node.record) : undefined;
+  const caller = delegate && store.getSession(delegate.callerId);
   const inFlight = node.kind === 'session' && node.promptInFlight;
   return {
     sessionId: node.id,
@@ -1144,13 +1385,23 @@ export function chatView(
           ? { parentId: node.parentId, parentTitle: nodeTitle(store, node.parentId) }
           : undefined,
       temporaryOf: temporary ? temporaryBanner(store, temporary) : undefined,
-      connection: node.kind === 'session' && !temporary ? connectionBanner(node) : undefined,
+      delegateOf:
+        delegate && node.kind === 'session'
+          ? {
+              callerId: delegate.callerId,
+              callerTitle: caller ? nodeTitle(store, caller.id) : 'a removed session',
+              state: delegateTurnLabel(node),
+            }
+          : undefined,
+      // A delegate (#29) is resumed by its caller's next prompt: being disconnected between turns is normal.
+      connection:
+        node.kind === 'session' && !temporary && !delegate ? connectionBanner(node) : undefined,
     },
     composer: {
-      // A temporary session takes one prompt (#134): no composer.
-      visible: isSession && !temporary,
+      // A temporary session takes one prompt (#134), a delegate only its caller's (#29): no composer.
+      visible: isSession && !temporary && !delegate,
       // While a turn runs the composer stays open: prompts sent then are queued (see `SessionService.submit`).
-      enabled: isSession && connected,
+      enabled: isSession && connected && root.replacing !== true,
       disabledReason: root ? composerDisabledReason(root) : undefined,
       running: inFlight || running,
       queued:
@@ -1167,15 +1418,26 @@ export function chatView(
         hint: c.inputHint,
         setting: node.kind === 'session' ? settingsCommandArgument(node, c.name) : undefined,
       })),
-      prompts: isSession ? (ctx.prompts?.() ?? []) : [],
+      prompts: isSession && root ? (ctx.prompts?.(root.id) ?? []) : [],
       history: isSession ? promptHistory(node.transcript, MAX_HISTORY) : [],
-      canCycleMode: isSession && connected && nextMode(node) !== undefined,
+      canCycleMode:
+        isSession && connected && userDriven(node.record) && nextMode(node) !== undefined,
       canSteer:
         node.kind === 'session' &&
         connected &&
         (inFlight || running) &&
         node.capabilities?.steering === true,
       acceptsImages: node.kind === 'session' && node.capabilities?.images === true,
+      committee:
+        isSession && root && ctx.committee
+          ? ctx.committee(root.id)
+          : { enabled: false, title: 'Review branch with committee' },
+      // #88: they answer the last turn; the host drops them when the setting is off.
+      promptSuggestions:
+        node.kind === 'session' && !temporary && !delegate && connected && !(inFlight || running)
+          ? (node.promptSuggestions ?? []).slice(0, PROMPT_SUGGESTIONS_MAX)
+          : [],
+      promptSuggestionsSeq: node.promptSuggestionsSeq ?? 0,
     },
     pendingKeys: node.pendingRequests.map((r) => r.key),
   };

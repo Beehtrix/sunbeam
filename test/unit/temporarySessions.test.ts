@@ -6,10 +6,16 @@ import path from 'node:path';
 import { AcpConnection } from '../../src/acp/AcpConnection';
 import { REDACTED, redactSecrets } from '../../src/acp/redact';
 import { TrafficLog } from '../../src/acp/TrafficLog';
+import { chatItems, delegationOf, reviewFinding } from '../../src/chat/chatPresentation';
 import { RecordPersistence, TranscriptCache } from '../../src/model/persistence';
 import { SessionService } from '../../src/model/SessionService';
 import { SessionStore } from '../../src/model/SessionStore';
-import { lastReply, TemporarySessions, temporaryToForget } from '../../src/model/TemporarySessions';
+import {
+  isValidTemporaryKeep,
+  lastReply,
+  TemporarySessions,
+  temporaryToForget,
+} from '../../src/model/TemporarySessions';
 import { TrackingBroker } from '../../src/model/TrackingBroker';
 import { transcriptForPrompt } from '../../src/model/transcriptText';
 import {
@@ -93,12 +99,32 @@ suite('Temporary sessions: prompt variables (#134)', () => {
     assert.ok(composerPrompts(lib).some((p) => p.id === 'review-branch'));
   });
 
-  test('extractResult takes the last <result> block without the line breaks inside the markers', () => {
+  test('extractResult takes the first <result> to the last </result> without the line breaks inside the markers', () => {
     assert.equal(
       extractResult('Sure.\n<result>\nNew text\n\nline 2\n</result>\n'),
       'New text\n\nline 2',
     );
-    assert.equal(extractResult('<result>one</result> then <result>two</result>'), 'two');
+    // #139: a result that mentions the markers itself stays whole.
+    assert.equal(
+      extractResult('<result>\nWrap the answer in <result> tags.\n</result>'),
+      'Wrap the answer in <result> tags.',
+    );
+    assert.equal(
+      extractResult('<result>\nUse <result>x</result> here.\n</result>'),
+      'Use <result>x</result> here.',
+    );
+    assert.equal(extractResult('</result> <result>'), undefined);
+    // #139 review: a preamble that mentions the tag stays out (markers on their own lines win).
+    assert.equal(
+      extractResult('Here it is inside <result> tags:\n<result>\nNew text\n</result>\nDone.'),
+      'New text',
+    );
+    assert.equal(
+      extractResult(
+        'Wrapped in <result></result>:\n  <result>\nA <result> inside\n</result>\n  </result>  \n',
+      ),
+      'A <result> inside\n</result>',
+    );
     assert.equal(extractResult('<result>\r\n  x\r\n</result>'), '  x');
     assert.equal(extractResult('No marker here'), undefined);
     assert.equal(extractResult('<result>unterminated'), undefined);
@@ -165,7 +191,11 @@ interface TempRig {
 }
 
 /** A window over shared persistence. The harness id is the mock scenario name. */
-function tempRig(kv: Map<string, unknown>, cacheDir: string, keep = 10): TempRig {
+function tempRig(
+  kv: Map<string, unknown>,
+  cacheDir: string,
+  keep: number | (() => unknown) = 10,
+): TempRig {
   const logger = new MemoryLogger();
   const store = new SessionStore({ logger, debounceMs: 1 });
   const broker = new ScriptedBroker();
@@ -217,7 +247,12 @@ function tempRig(kv: Map<string, unknown>, cacheDir: string, keep = 10): TempRig
       },
     },
   });
-  const temps = new TemporarySessions({ store, sessions: service, logger, keep: () => keep });
+  const temps = new TemporarySessions({
+    store,
+    sessions: service,
+    logger,
+    keep: typeof keep === 'number' ? () => keep : keep,
+  });
   return { service, store, temps, broker, connections, deleted };
 }
 
@@ -412,6 +447,74 @@ suite('Temporary sessions: runs (#134, mock agent)', function () {
     assert.equal(r.store.getSession(ids[1]!), undefined, 'Delete forgets it');
   });
 
+  test('a lowered cap applies on prune, not only when the next run ends (#139)', async () => {
+    let keep = 3;
+    r = tempRig(kv, path.join(dir, '.cache'), () => keep);
+    const origin = await r.service.startSession('temp-no-marker', dir);
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++)
+      ids.push((await r.temps.start(request(origin.id, 'temp-review', 'review')).done).tempId!);
+    keep = 1;
+    // Overlapping calls (startup and a settings change) forget each session once.
+    await Promise.all([r.temps.prune(), r.temps.prune()]);
+    const { store } = r;
+    assert.deepEqual(
+      ids.map((id) => store.getSession(id) !== undefined),
+      [false, false, true],
+      'only the newest stays',
+    );
+    assert.ok(r.store.getSession(origin.id), 'normal sessions are never pruned');
+  });
+
+  test('a cap that is still changing applies only once it settles, also for a run that ends meanwhile (#139)', async () => {
+    let keep: () => unknown = () => 3;
+    r = tempRig(kv, path.join(dir, '.cache'), () => keep());
+    const origin = await r.service.startSession('temp-no-marker', dir);
+    const run = () => r!.temps.start(request(origin.id, 'temp-review', 'review')).done;
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) ids.push((await run()).tempId!);
+    const { store } = r;
+    const kept = () => ids.map((id) => store.getSession(id) !== undefined);
+
+    // The Settings editor passes through 1 while the cap is typed: a run that ends meanwhile doesn't prune with it.
+    keep = () => 1;
+    r.temps.pruneSoon(10_000);
+    ids.push((await run()).tempId!);
+    assert.deepEqual(kept(), [true, true, true, true], 'the run end waited for the cap to settle');
+    // The next change restarts the wait; only the settled value counts.
+    keep = () => 3;
+    r.temps.pruneSoon(50);
+    await new Promise((res) => setTimeout(res, 150));
+    assert.deepEqual(kept(), [false, true, true, true], 'the settled cap applies');
+  });
+
+  test('a malformed cap forgets nothing; a failed prune does not stop later ones (#139)', async () => {
+    let keep: () => unknown = () => 3;
+    r = tempRig(kv, path.join(dir, '.cache'), () => keep());
+    const origin = await r.service.startSession('temp-no-marker', dir);
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++)
+      ids.push((await r.temps.start(request(origin.id, 'temp-review', 'review')).done).tempId!);
+    const { store } = r;
+    const kept = () => ids.map((id) => store.getSession(id) !== undefined);
+
+    for (const bad of ['invalid', Number.NaN, -1, 1.5, 101, null]) {
+      keep = () => bad;
+      await r.temps.prune();
+    }
+    assert.deepEqual(kept(), [true, true, true], 'nothing forgotten');
+    assert.equal(isValidTemporaryKeep(0), true);
+    assert.equal(isValidTemporaryKeep(100), true);
+
+    keep = () => {
+      throw new Error('boom');
+    };
+    await r.temps.prune();
+    keep = () => 2;
+    await r.temps.prune();
+    assert.deepEqual(kept(), [false, true, true], 'the next prune still runs');
+  });
+
   test('a reload marks a running temporary session and its card interrupted, and does not reconnect it', async () => {
     const cacheDir = path.join(dir, '.cache');
     const before = tempRig(kv, cacheDir);
@@ -441,6 +544,41 @@ suite('Temporary sessions: runs (#134, mock agent)', function () {
     const outcomes = await r.service.reconnectAll();
     assert.equal(r.store.getSession(tempId)?.connected, false);
     assert.equal(outcomes.length, 1, 'only the original session reconnects');
+  });
+
+  test('a review stays actionable and in its turn after reloading with replay (#136)', async () => {
+    const cacheDir = path.join(dir, '.cache');
+    r = tempRig(kv, cacheDir);
+    const origin = await r.service.startSession('reconnect-load-turns', dir);
+    await r.service.prompt(origin.id, 'first prompt');
+    const run = await r.temps.start(request(origin.id, 'temp-review', 'review')).done;
+    r.temps.setOutcome(run, '2 findings');
+    await r.service.prompt(origin.id, 'second prompt');
+
+    for (const reload of ['first reload', 'second reload']) {
+      await closeTempRig(r);
+      r = tempRig(kv, cacheDir);
+      await r.service.restore();
+      r.temps.markInterrupted();
+      assert.deepEqual(await r.service.reconnectAll(), ['loaded']);
+      const session = r.store.getSession(origin.id)!;
+      assert.equal(session.history, 'replay');
+      assert.deepEqual(
+        session.transcript.flatMap((t) =>
+          t.kind === 'message' ? [t.text] : t.kind === 'delegation' ? [t.runId] : [],
+        ),
+        ['first prompt', 'an answer', run.runId, 'second prompt', 'an answer'],
+        reload,
+      );
+      const ctx = { store: r.store, harnessDisplayName: () => 'Mock' };
+      const card = chatItems(ctx, session).find((item) => item.kind === 'delegation')!;
+      assert.equal(card.canOpen, true);
+      assert.equal(delegationOf(session, card.id)?.runId, run.runId);
+      const finding = reviewFinding(ctx, session, card.id, 0);
+      assert.equal(finding?.path, path.join(dir, 'math.ts'));
+      assert.equal(finding.finding.line, 3);
+      assert.equal(finding.finding.title, 'Stop the average loop before the end of the array');
+    }
   });
 
   test('pure helpers: cap order and the last reply', () => {
@@ -529,7 +667,7 @@ suite('Temporary sessions: panel rows and Run With… (#134)', () => {
       finishedAt: '2026-12-10T10:02:00.000Z',
       cost: { amount: 0.04, currency: 'USD' },
     });
-    temp('t2', { state: 'running' }, '2026-12-10T10:05:00.000Z');
+    const running = temp('t2', { state: 'running' }, '2026-12-10T10:05:00.000Z');
     assert.deepEqual(
       temporarySessions(store).map((s) => s.id),
       ['t2', 't1'],
@@ -538,6 +676,11 @@ suite('Temporary sessions: panel rows and Run With… (#134)', () => {
     assert.equal(
       temporaryDescription(store, done, new Date('2026-12-10T11:00:00Z'), 'en-US'),
       'for Fix login · 2m · $0.04',
+    );
+    // #139: no duration while it runs (the row isn't refreshed as time passes).
+    assert.equal(
+      temporaryDescription(store, running, new Date('2026-12-10T11:00:00Z'), 'en-US'),
+      'for Fix login · running · —',
     );
     const lines = Object.fromEntries(temporaryTooltipLines(store, done, 'Codex', 'en-US'));
     assert.equal(lines['Preset'], 'Default');
@@ -591,5 +734,34 @@ suite('Temporary sessions: panel rows and Run With… (#134)', () => {
       harnessName: 'Claude',
     });
     assert.equal(runTargetOf(harnesses, 'nope'), undefined);
+  });
+
+  test('Run With… for a review (#237): the review presets first, missing ones left out', () => {
+    const harnesses = [
+      { id: 'codex', name: 'Codex', presets: [{ id: 'fast', label: 'Fast' }] },
+      { id: 'claude', name: 'Claude', presets: [] },
+    ];
+    const items = runTargetItems(harnesses, 'claude', [
+      { harness: 'codex', preset: 'fast' },
+      { harness: 'claude' },
+      { harness: 'codex', preset: 'gone' },
+      { harness: 'removed' },
+    ]);
+    assert.deepEqual(
+      items.slice(0, 3).map((i) => (i.separator ? '—' : i.label)),
+      ['$(checklist) Codex · Fast', '$(checklist) Claude · defaults', '—'],
+    );
+    const [review] = items;
+    assert.equal(review?.description, 'review preset');
+    assert.deepEqual(runTargetOf(harnesses, review.value), {
+      harnessId: 'codex',
+      harnessName: 'Codex',
+      presetId: 'fast',
+      presetLabel: 'Fast',
+    });
+    assert.deepEqual(runTargetOf(harnesses, items[1]?.value), {
+      harnessId: 'claude',
+      harnessName: 'Claude',
+    });
   });
 });

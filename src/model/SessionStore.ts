@@ -1,11 +1,18 @@
 import { type SessionRoots } from '../acp/types';
 import { Emitter } from '../util/emitter';
 import { type Logger } from '../util/logger';
+import { shiftFileOffsets } from './adapters/common';
 import { type InternalEvent, type Patch, type SubagentPatch, type ToolCallPatch } from './events';
 import { ModifiedFilesTracker } from './ModifiedFilesTracker';
 import { nextChecklistStart } from './plans';
+import {
+  type DelegationItem,
+  restoreCards,
+  setAsideCards,
+  type SetAsideCards,
+} from './replayCards';
 import { deriveState, mostUrgent } from './stateDeriver';
-import { buildTurnSummary, turnDidWork, turnStart } from './turnSummary';
+import { buildTurnSummary, currentTurnItems, turnDidWork, turnStart } from './turnSummary';
 import {
   emptySessionData,
   type ConnectionIssue,
@@ -28,6 +35,7 @@ import {
   type ShellChanges,
   type ToolCall,
   type TranscriptItem,
+  type TurnScope,
 } from './types';
 import { type WorktreeProbe } from './worktreeProbe';
 
@@ -45,6 +53,7 @@ export type ChangeKey =
   | 'pending'
   | 'transcript'
   | 'commands'
+  | 'suggestions'
   | 'record'
   | 'connection'
   | 'worktree'
@@ -54,6 +63,17 @@ export type ChangeKey =
 export interface SessionChange {
   sessionId: string;
   keys: ChangeKey[];
+}
+
+/**
+ * A change the account quota of a harness depends on (#183 review): a top-level session's quota snapshot was set,
+ * its connection went up or down, or it was removed. Immediate and in order, unlike the batched session changes,
+ * so no snapshot or disconnect is lost between two flushes.
+ */
+export interface QuotaSourceChange {
+  sessionId: string;
+  harnessId: string;
+  kind: 'quota' | 'connection' | 'removed';
 }
 
 export interface ToolCallChange {
@@ -79,6 +99,61 @@ type MessageItem = Extract<TranscriptItem, { kind: 'message' }>;
 const MERGE_WINDOW = 50;
 /** Default terminal output kept per terminal for the chat (the tail). */
 export const DEFAULT_MAX_TERMINAL_OUTPUT = 1024 * 1024;
+
+type SentFilesItem = Extract<TranscriptItem, { kind: 'files' }>;
+
+/** A tool's own name (`send_file`, `mcp__sunbeam__send_file`, …) or its title, not a mention in other text. */
+interface AnchorTool {
+  name: RegExp;
+  title: string;
+}
+const SEND_FILE: AnchorTool = {
+  name: /(^|__|[^A-Za-z0-9_])send_file$/,
+  title: 'Send file to the user',
+};
+/** Browser screenshots go after their own `screenshot_page` call, never a `send_file` one (#265 review). */
+const SCREENSHOT_PAGE: AnchorTool = {
+  name: /(^|__|[^A-Za-z0-9_])screenshot_page$/,
+  title: 'Screenshot page',
+};
+
+/**
+ * The tool call sent files go after (#187): a call of `tool` in the current turn (after the last prompt or turn end)
+ * that is still pending or in progress and has no files yet; the newest one if several. Undefined when there is
+ * none (e.g. its `tool_call` has not arrived yet): the files then go at the end.
+ */
+function sendFileAnchor(node: SessionNode, tool: AnchorTool = SEND_FILE): string | undefined {
+  const used = new Set<string>();
+  for (let i = node.transcript.length - 1; i >= 0; i--) {
+    const t = node.transcript[i];
+    if (!t) continue;
+    if (t.kind === 'turnEnd' || t.kind === 'divider') return undefined;
+    if (t.kind === 'message' && t.role === 'user') return undefined;
+    if (t.kind === 'files' && t.afterToolCallId) used.add(t.afterToolCallId);
+    if (t.kind !== 'toolCall' || used.has(t.toolCallId)) continue;
+    const tc = node.toolCalls.get(t.toolCallId);
+    if (!tc || (tc.status !== undefined && tc.status !== 'pending' && tc.status !== 'in_progress'))
+      continue;
+    const names = [tc.name, tc.title].map((n) => n?.trim() ?? '');
+    if (names.some((n) => tool.name.test(n) || n === tool.title)) return tc.toolCallId;
+  }
+  return undefined;
+}
+
+/**
+ * #303: the items of the turn a stop interrupted. Open: the current turn. Ended by the agent meanwhile: the turn
+ * before its last turn end (and that end's index, for its walkthrough).
+ */
+function stoppedTurnItems(
+  transcript: readonly TranscriptItem[],
+  open: boolean,
+): { items: TranscriptItem[]; turnEndIndex?: number | undefined } {
+  if (open) return { items: currentTurnItems(transcript) };
+  let end = transcript.length - 1;
+  while (end >= 0 && transcript[end]?.kind !== 'turnEnd') end--;
+  if (end < 0) return { items: [] };
+  return { items: currentTurnItems(transcript.slice(0, end)), turnEndIndex: end };
+}
 
 /** How a reconnect treats the existing transcript: rebuilt from a replay, or kept (resume without replay). */
 export type ReconnectMode = 'replay' | 'keep';
@@ -106,8 +181,29 @@ export class SessionStore {
   private readonly echoes = new Map<string, string>();
   /** v2 steered prompts (#84) whose `user_message` has not arrived yet: message IDs per session. */
   private readonly steeredIds = new Map<string, Set<string>>();
+  /**
+   * v2 generated prompts (#231) sent with `session/prompt` whose `user_message` has not arrived yet: the name, and
+   * the text sent, which the message must match (the agent reports the message ID only once the turn ends).
+   */
+  private readonly pendingTitles = new Map<string, { title: string; text: string }>();
+  /** v2 user messages named by ID (#231) before they arrived (a steer response): name per message ID, per session. */
+  private readonly titledIds = new Map<string, Map<string, string>>();
+  /**
+   * v2 user messages named from their first chunk (#231), until the turn's end confirms the ID: the message and
+   * the text sent. The name is dropped when the message stops matching or the confirmed ID is another one.
+   */
+  private readonly provisionalTitles = new Map<string, { item: MessageItem; text: string }>();
   /** Top-level sessions whose history is being replayed (`session/load`, v2 resume with replay). */
   private readonly replaying = new Set<string>();
+  /**
+   * `send_file` items (#187) of sessions whose history is being replayed: the replay does not have them, so they go
+   * back after their tool call when it is replayed (or at the end).
+   */
+  private readonly sentFilesStash = new Map<string, SentFilesItem[]>();
+  /** Only the original chat owns these cards. ACP history cannot replay their findings. */
+  private readonly delegationStash = new Map<string, SetAsideCards>();
+  /** A v2 agent may not have echoed the user's clear command yet. */
+  private readonly clearedDelegations = new WeakSet<DelegationItem>();
   /** Subagent IDs already flagged as colliding with another session's node (#20), so it is noted once. */
   private readonly collisions = new Set<string>();
 
@@ -115,6 +211,7 @@ export class SessionStore {
   private readonly treeEmitter = new Emitter<void>();
   private readonly recordEmitter = new Emitter<SessionRecord>();
   private readonly toolCallEmitter = new Emitter<ToolCallChange>();
+  private readonly quotaSourceEmitter = new Emitter<QuotaSourceChange>();
   /** Debounced, per-session change keys. */
   readonly onDidChangeSession = this.sessionEmitter.event;
   /** Debounced: something in the session tree changed. */
@@ -123,6 +220,8 @@ export class SessionStore {
   readonly onDidChangeRecord = this.recordEmitter.event;
   /** Immediate: a live tool call was created or updated (not during history replay); for timing-sensitive work (#112). */
   readonly onDidUpdateToolCall = this.toolCallEmitter.event;
+  /** Immediate: see `QuotaSourceChange` (#183). */
+  readonly onDidChangeQuotaSource = this.quotaSourceEmitter.event;
 
   private readonly debounceMs: number;
   private readonly maxTranscript: number;
@@ -213,7 +312,10 @@ export class SessionStore {
   addSession(
     record: SessionRecord,
     info: Partial<
-      Pick<SessionLive, 'protocolVersion' | 'agentInfo' | 'capabilities' | 'agentInstructions'>
+      Pick<
+        SessionLive,
+        'protocolVersion' | 'agentInfo' | 'capabilities' | 'agentInstructions' | 'mcpSetup'
+      >
     > & {
       connected: boolean;
     },
@@ -233,6 +335,7 @@ export class SessionStore {
     node.agentInfo = info.agentInfo ?? node.agentInfo;
     node.capabilities = info.capabilities ?? node.capabilities;
     node.agentInstructions = info.agentInstructions ?? node.agentInstructions;
+    node.mcpSetup = info.mcpSetup ?? node.mcpSetup;
     node.connected = info.connected;
     this.nodes.set(record.id, node);
     this.recompute(record.id);
@@ -251,9 +354,19 @@ export class SessionStore {
       }
     }
     for (const n of this.subtree(id)) {
+      const removed = this.nodes.get(n);
+      if (removed?.kind === 'session')
+        this.quotaSourceEmitter.fire({
+          sessionId: n,
+          harnessId: removed.record.harnessId,
+          kind: 'removed',
+        });
       this.nodes.delete(n);
       this.trackers.delete(n);
       this.pendingKeys.delete(n);
+      this.replaying.delete(n);
+      this.sentFilesStash.delete(n);
+      this.delegationStash.delete(n);
     }
     this.schedule();
   }
@@ -339,8 +452,13 @@ export class SessionStore {
     s.promptInFlight = false;
     s.reportedState = undefined;
     s.turnStart = undefined;
+    // #88: they answered the old connection's last turn; replayed ones are ignored, so none come back.
+    s.promptSuggestions = undefined;
     this.echoes.delete(id);
     this.steeredIds.delete(id);
+    this.pendingTitles.delete(id);
+    this.titledIds.delete(id);
+    this.provisionalTitles.delete(id);
     // A restarted session starts with no modified files and no current plan, whatever the mode (#41, #43).
     s.modifiedFiles.clear();
     this.trackers.delete(id);
@@ -349,6 +467,15 @@ export class SessionStore {
     s.checklistStart = undefined;
     s.hasHadPlan = undefined;
     if (mode === 'replay') {
+      const sent = s.transcript.filter((t): t is SentFilesItem => t.kind === 'files');
+      if (sent.length) this.sentFilesStash.set(id, sent);
+      else this.sentFilesStash.delete(id);
+      // A replay that starts over keeps the cards of the first one: the half-replayed transcript has none.
+      if (!this.delegationStash.has(id))
+        this.delegationStash.set(
+          id,
+          setAsideCards(s.transcript, (item) => this.clearedDelegations.has(item)),
+        );
       s.transcript = [];
       s.toolCalls.clear();
       s.plans.clear();
@@ -359,7 +486,17 @@ export class SessionStore {
       this.replaying.add(id);
     }
     this.recompute(id);
-    this.changed(id, 'transcript', 'toolCalls', 'plans', 'files', 'subagents', 'pending', 'state');
+    this.changed(
+      id,
+      'transcript',
+      'toolCalls',
+      'plans',
+      'files',
+      'subagents',
+      'pending',
+      'state',
+      'suggestions',
+    );
   }
 
   /**
@@ -369,8 +506,22 @@ export class SessionStore {
   endReplay(id: string, completed: boolean): void {
     const s = this.getSession(id);
     if (!s || !this.replaying.delete(id)) return;
-    if (completed) s.history = 'replay';
-    else {
+    const sent = this.sentFilesStash.get(id) ?? [];
+    this.sentFilesStash.delete(id);
+    const cards = this.delegationStash.get(id);
+    this.delegationStash.delete(id);
+    if (completed) {
+      s.history = 'replay';
+      // Files whose tool call the replay did not bring back go at the end; browser screenshots are dropped (their
+      // conversation is gone, e.g. after `/clear`, and the agent's history keeps its own copy; #265 review).
+      for (const item of sent) if (!item.screenshot) this.pushTranscript(s, item);
+      const unplaced = cards ? restoreCards(s.transcript, cards) : 0;
+      if (unplaced)
+        this.options.logger.info(
+          `Session ${id}: the replay has no prompts; ${unplaced} run card(s) moved to the end`,
+        );
+      this.limitTranscript(s);
+    } else {
       s.transcript = [];
       s.history = undefined;
     }
@@ -390,6 +541,8 @@ export class SessionStore {
     for (const nodeId of this.subtree(id)) {
       const node = this.nodes.get(nodeId);
       if (!node) continue;
+      for (const t of node.transcript) if (t.kind === 'delegation') this.clearedDelegations.add(t);
+      this.delegationStash.delete(nodeId);
       if (node.modifiedFiles.size) {
         node.modifiedFiles.clear();
         this.changed(nodeId, 'files');
@@ -416,11 +569,47 @@ export class SessionStore {
     this.changed(id, 'transcript');
   }
 
+  /**
+   * Files an agent sent with `send_file` (#187), shown after the `send_file` tool call in flight, else at the end;
+   * with `screenshot`, a browser screenshot after its `screenshot_page` call. Returns false for an unknown node.
+   */
+  addSentFiles(
+    id: string,
+    files: unknown[],
+    caption?: string,
+    opts?: { screenshot?: boolean },
+  ): boolean {
+    const node = this.nodes.get(id);
+    if (!node) return false;
+    const screenshot = opts?.screenshot === true;
+    const afterToolCallId = sendFileAnchor(node, screenshot ? SCREENSHOT_PAGE : SEND_FILE);
+    const item: SentFilesItem = {
+      kind: 'files',
+      files,
+      ...(caption ? { caption } : {}),
+      ...(afterToolCallId ? { afterToolCallId } : {}),
+      ...(screenshot ? { screenshot: true as const } : {}),
+    };
+    const at = afterToolCallId
+      ? node.transcript.findIndex((t) => t.kind === 'toolCall' && t.toolCallId === afterToolCallId)
+      : -1;
+    // Right after the tool call, behind any files it already sent.
+    let insert = at < 0 ? node.transcript.length : at + 1;
+    while (node.transcript[insert]?.kind === 'files') insert++;
+    if (insert >= node.transcript.length) this.pushTranscript(node, item);
+    else node.transcript.splice(insert, 0, item);
+    this.changed(id, 'transcript');
+    return true;
+  }
+
   /** Adds the card of a temporary session's run (#134) to the original session's chat. */
   addDelegation(originId: string, card: DelegationCard): void {
     const node = this.getSession(originId);
     if (!node) return;
-    this.pushTranscript(node, { kind: 'delegation', ...card });
+    const item: DelegationItem = { kind: 'delegation', ...card };
+    const cards = this.delegationStash.get(originId);
+    if (cards) cards.cards.set(item.runId, { item, turn: undefined });
+    else this.pushTranscript(node, item);
     this.changed(originId, 'transcript');
   }
 
@@ -430,10 +619,11 @@ export class SessionStore {
    */
   updateDelegation(originId: string, runId: string, patch: Partial<DelegationCard>): void {
     const node = this.getSession(originId);
-    const item = node?.transcript.find(
-      (t): t is Extract<TranscriptItem, { kind: 'delegation' }> =>
-        t.kind === 'delegation' && t.runId === runId,
-    );
+    if (!node) return;
+    const item =
+      node.transcript.find(
+        (t): t is DelegationItem => t.kind === 'delegation' && t.runId === runId,
+      ) ?? this.delegationStash.get(originId)?.cards.get(runId)?.item;
     if (!item) return;
     Object.assign(item, patch);
     this.changed(originId, 'transcript');
@@ -445,6 +635,11 @@ export class SessionStore {
     const root = this.getSession(rootId);
     if (!root || (root.quota === undefined && snapshot === undefined)) return;
     root.quota = snapshot;
+    this.quotaSourceEmitter.fire({
+      sessionId: rootId,
+      harnessId: root.record.harnessId,
+      kind: 'quota',
+    });
     for (const id of this.subtree(rootId)) this.changed(id, 'quota');
   }
 
@@ -458,6 +653,11 @@ export class SessionStore {
       // Never send queued prompts to a reconnected agent unasked: hand them back to the composer.
       this.restoreQueue(rootId);
     }
+    this.quotaSourceEmitter.fire({
+      sessionId: rootId,
+      harnessId: root.record.harnessId,
+      kind: 'connection',
+    });
     for (const id of this.subtree(rootId)) {
       this.recompute(id);
       this.changed(id, 'connection', 'state');
@@ -467,11 +667,23 @@ export class SessionStore {
   // ---------------- prompt queue ----------------
 
   /** Queues a prompt typed while the session was busy; returns its id. */
-  enqueuePrompt(id: string, text: string, attachments: PromptAttachment[]): string | undefined {
+  enqueuePrompt(
+    id: string,
+    text: string,
+    attachments: PromptAttachment[],
+    title?: string,
+    turn?: TurnScope,
+  ): string | undefined {
     const s = this.getSession(id);
     if (!s) return undefined;
     const queuedId = `q${++this.queueSeq}`;
-    s.queuedPrompts.push({ id: queuedId, text, attachments });
+    s.queuedPrompts.push({
+      id: queuedId,
+      text,
+      attachments,
+      ...(title ? { title } : {}),
+      ...(turn ? { turn } : {}),
+    });
     this.changed(id, 'queue');
     return queuedId;
   }
@@ -513,6 +725,14 @@ export class SessionStore {
     return draft;
   }
 
+  /** #178, #180: see `SessionLive.replacing`. */
+  setReplacing(id: string, replacing: boolean): void {
+    const s = this.getSession(id);
+    if (!s || (s.replacing === true) === replacing) return;
+    s.replacing = replacing || undefined;
+    this.changed(id, 'state');
+  }
+
   setPromptInFlight(id: string, inFlight: boolean): void {
     const s = this.getSession(id);
     if (!s) return;
@@ -533,6 +753,92 @@ export class SessionStore {
     this.pushTurnEnd(node, stopReason);
     this.recompute(id);
     this.changed(id, 'state', 'transcript');
+  }
+
+  /** #303: whether a node's turn is open (started and not ended yet). */
+  private turnOpen(node: SessionNode): boolean {
+    const reported = node.reportedState?.state;
+    return !!node.turnStart || reported === 'running' || reported === 'requires_action';
+  }
+
+  /**
+   * #303: the nodes of the tree whose turn is open now. Taken when a stop begins (before `session/cancel`), it is
+   * the scope of `endStoppedTurns`: only the turns the stop interrupted are touched.
+   */
+  openTurns(rootId: string): Set<string> {
+    const open = new Set<string>();
+    for (const id of this.subtree(rootId)) {
+      const node = this.nodes.get(id);
+      if (node && this.turnOpen(node)) open.add(id);
+    }
+    return open;
+  }
+
+  /**
+   * #303: after a stop the user asked for (Archive, Close…), ends the turns that were open when it began
+   * (`openTurns`). Their tool calls still pending (or without a status) or in progress end as cancelled. A turn
+   * still open gets a cancelled turn end. A turn the agent ended meanwhile (it answered the cancel) keeps its own
+   * end; its walkthrough then shows those commands as cancelled. Earlier turns are never touched.
+   */
+  endStoppedTurns(scope: ReadonlySet<string>): void {
+    for (const id of scope) {
+      const node = this.nodes.get(id);
+      if (!node) continue;
+      const open = this.turnOpen(node);
+      const { items, turnEndIndex } = stoppedTurnItems(node.transcript, open);
+      const cancelled = new Set<string>();
+      for (const t of items) {
+        if (t.kind !== 'toolCall' || cancelled.has(t.toolCallId)) continue;
+        const tc = node.toolCalls.get(t.toolCallId);
+        if (
+          !tc ||
+          (tc.status !== undefined && tc.status !== 'pending' && tc.status !== 'in_progress')
+        )
+          continue;
+        // Set directly, not through `apply`: the diffs it carries were tracked when they arrived.
+        const updated: ToolCall = { ...tc, status: 'cancelled' };
+        node.toolCalls.set(tc.toolCallId, updated);
+        cancelled.add(tc.toolCallId);
+        this.toolCallEmitter.fire({ sessionId: id, toolCall: updated });
+      }
+      if (cancelled.size) this.changed(id, 'toolCalls', 'transcript');
+      if (!open) {
+        this.cancelSummaryCommands(node, turnEndIndex, cancelled);
+        continue;
+      }
+      if (node.reportedState) node.reportedState = { state: 'idle', stopReason: 'cancelled' };
+      node.stopReason = 'cancelled';
+      node.error = undefined;
+      node.lastTurnEndedAt = this.now().toISOString();
+      this.pushTurnEnd(node, 'cancelled');
+      this.recompute(id);
+      this.changedWithAncestors(id, 'state', 'transcript');
+    }
+  }
+
+  /** #303: the walkthrough of an ended turn shows the commands the stop cancelled as cancelled, not "unknown". */
+  private cancelSummaryCommands(
+    node: SessionNode,
+    turnEndIndex: number | undefined,
+    cancelled: ReadonlySet<string>,
+  ): void {
+    const end = turnEndIndex === undefined ? undefined : node.transcript[turnEndIndex];
+    if (end?.kind !== 'turnEnd' || !end.summary || turnEndIndex === undefined) return;
+    const { summary } = end;
+    if (!summary.commands.some((c) => cancelled.has(c.toolCallId) && c.outcome === 'unknown'))
+      return;
+    node.transcript[turnEndIndex] = {
+      ...end,
+      summary: {
+        ...summary,
+        commands: summary.commands.map((c) =>
+          cancelled.has(c.toolCallId) && c.outcome === 'unknown'
+            ? { ...c, outcome: 'cancelled' }
+            : c,
+        ),
+      },
+    };
+    this.changed(node.id, 'transcript');
   }
 
   /** A pending permission / elicitation; with `detail`, also a card in the node's transcript. */
@@ -692,17 +998,27 @@ export class SessionStore {
         if (this.isEchoOfLocalPrompt(node, e)) return;
         const target = this.findMessage(node, e.role, e.messageId, true);
         if (target) {
+          // File cards keep their place in the text (#187): offsets count from the message's start.
+          if (e.attachments)
+            target.attachments = [
+              ...(target.attachments ?? []),
+              ...shiftFileOffsets(e.attachments, target.text.length),
+            ];
           target.text += e.text;
-          if (e.attachments) target.attachments = [...(target.attachments ?? []), ...e.attachments];
+          this.timeThought(id, target);
+          this.checkProvisionalTitle(id, target);
         } else {
-          this.pushTranscript(node, {
+          const item: MessageItem = {
             kind: 'message',
             role: e.role,
             ...(e.messageId ? { messageId: e.messageId } : {}),
             text: e.text,
             ...(e.attachments ? { attachments: e.attachments } : {}),
             ...(this.takeSteered(id, e.role, e.messageId) ? { steered: true } : {}),
-          });
+          };
+          this.timeThought(id, item);
+          this.nameNewMessage(id, item, false);
+          this.pushTranscript(node, item);
         }
         this.changed(id, 'transcript');
         return;
@@ -714,15 +1030,22 @@ export class SessionStore {
           target.text = e.text;
           target.attachments = e.attachments;
           if (steered) target.steered = true;
+          this.timeThought(id, target);
+          if (e.title) target.title = e.title;
+          else this.checkProvisionalTitle(id, target);
         } else {
-          this.pushTranscript(node, {
+          const item: MessageItem = {
             kind: 'message',
             role: e.role,
             messageId: e.messageId,
             text: e.text,
             ...(e.attachments ? { attachments: e.attachments } : {}),
             ...(steered ? { steered: true } : {}),
-          });
+            ...(e.title ? { title: e.title } : {}),
+          };
+          this.timeThought(id, item);
+          if (!e.title) this.nameNewMessage(id, item, true);
+          this.pushTranscript(node, item);
         }
         this.changed(id, 'transcript');
         return;
@@ -825,16 +1148,24 @@ export class SessionStore {
         return;
       }
       case 'SessionMessage': {
-        const existing = e.chunk
-          ? node.transcript
-              .slice(-MERGE_WINDOW)
-              .find(
-                (t): t is Extract<TranscriptItem, { kind: 'sessionMessage' }> =>
-                  t.kind === 'sessionMessage' && t.messageId === e.messageId,
-              )
-          : undefined;
-        if (existing) existing.text += e.text;
-        else {
+        // Merged by message id (#278 review): ACP may send the sender and recipient after the text, as a chunk or a
+        // full message without content. A chunk adds its text; a full message with text replaces it; either fills in
+        // the sender and recipient. A full message without an id is always new.
+        const existing =
+          e.chunk || e.messageId
+            ? node.transcript
+                .slice(-MERGE_WINDOW)
+                .find(
+                  (t): t is Extract<TranscriptItem, { kind: 'sessionMessage' }> =>
+                    t.kind === 'sessionMessage' && t.messageId === e.messageId,
+                )
+            : undefined;
+        if (existing) {
+          if (e.chunk) existing.text += e.text;
+          else if (e.text) existing.text = e.text;
+          if (e.senderSessionId) existing.senderSessionId = e.senderSessionId;
+          if (e.recipientSessionId) existing.recipientSessionId = e.recipientSessionId;
+        } else {
           this.pushTranscript(node, {
             kind: 'sessionMessage',
             messageId: e.messageId,
@@ -939,6 +1270,13 @@ export class SessionStore {
           this.changed(id, 'commands');
           return;
         }
+      case 'PromptSuggestionsReplaced':
+        // Agents should not replay them; any that arrive with history are stale (#88).
+        if (this.isReplayingTree(id)) return;
+        node.promptSuggestions = e.suggestions.length ? e.suggestions : undefined;
+        node.promptSuggestionsSeq = (node.promptSuggestionsSeq ?? 0) + 1;
+        this.changed(id, 'suggestions');
+        return;
       case 'ReplayComplete':
         // v2: the root's marker ends its replay; children have their own markers (nothing to do for them).
         if (node.kind === 'session') this.endReplay(id, true);
@@ -986,6 +1324,83 @@ export class SessionStore {
     if (idx < 0) return;
     node.transcript.splice(idx, 1);
     this.changed(id, 'transcript');
+  }
+
+  /**
+   * Names the v2 user message that reports the prompt `text` just sent (#231): the next new live user message with
+   * that text (a chunk: a start of it, provisionally). `undefined` drops a name no message took (the turn ended).
+   */
+  expectTitle(id: string, title: string | undefined, text = ''): void {
+    this.provisionalTitles.delete(id);
+    if (title) this.pendingTitles.set(id, { title, text });
+    else this.pendingTitles.delete(id);
+  }
+
+  /**
+   * Names a v2 user message by its ID (#231), once the agent reports the ID (a steer response, a turn's end). A
+   * message not seen yet is named when it arrives. A message another one named provisionally under this name
+   * loses it.
+   */
+  nameMessage(id: string, messageId: string, title: string): void {
+    const node = this.nodes.get(id);
+    if (!node) return;
+    const provisional = this.provisionalTitles.get(id);
+    if (provisional?.item.title === title) {
+      this.provisionalTitles.delete(id);
+      if (provisional.item.messageId !== messageId) {
+        delete provisional.item.title;
+        this.changed(id, 'transcript');
+      }
+    }
+    const target = this.findMessage(node, 'user', messageId, false);
+    if (!target) {
+      let titles = this.titledIds.get(id);
+      if (!titles) this.titledIds.set(id, (titles = new Map<string, string>()));
+      titles.set(messageId, title);
+      return;
+    }
+    if (target.title === title) return;
+    target.title = title;
+    this.changed(id, 'transcript');
+  }
+
+  /**
+   * Names a new live user message (#231): by its ID when one was given, else the pending prompt's name when the
+   * message is the text sent. `whole`: the message's full text (an upsert), which must equal it; a first chunk
+   * need only start it, and is named provisionally. Replayed history is never named.
+   */
+  private nameNewMessage(id: string, item: MessageItem, whole: boolean): void {
+    if (item.role !== 'user' || this.replaying.has(id)) return;
+    const titles = item.messageId ? this.titledIds.get(id) : undefined;
+    const byId = item.messageId ? titles?.get(item.messageId) : undefined;
+    if (titles && item.messageId && byId !== undefined) {
+      titles.delete(item.messageId);
+      if (!titles.size) this.titledIds.delete(id);
+      item.title = byId;
+      return;
+    }
+    const pending = this.pendingTitles.get(id);
+    if (!pending) return;
+    const sent = pending.text.trim();
+    const got = item.text.trim();
+    if (whole ? got !== sent : !got || !sent.startsWith(got)) return;
+    this.pendingTitles.delete(id);
+    item.title = pending.title;
+    if (!whole) this.provisionalTitles.set(id, { item, text: sent });
+  }
+
+  /**
+   * A provisionally named message (#231) that grew or changed away from the text sent loses the name, which waits
+   * for the next message again.
+   */
+  private checkProvisionalTitle(id: string, target: MessageItem): void {
+    const provisional = this.provisionalTitles.get(id);
+    if (provisional?.item !== target) return;
+    if (provisional.text.startsWith(target.text.trim())) return;
+    this.provisionalTitles.delete(id);
+    if (target.title && !this.pendingTitles.has(id))
+      this.pendingTitles.set(id, { title: target.title, text: provisional.text });
+    delete target.title;
   }
 
   private takeSteered(id: string, role: string, messageId: string | undefined): boolean {
@@ -1156,6 +1571,14 @@ export class SessionStore {
     return t;
   }
 
+  /** #293: a live thought's timing, for "Thought for 12s": not while history replays (its chunks come at once). */
+  private timeThought(id: string, item: MessageItem): void {
+    if (item.role !== 'thought' || this.isReplayingTree(id)) return;
+    const at = this.now().toISOString();
+    item.startedAt ??= at;
+    item.endedAt = at;
+  }
+
   private findMessage(
     node: SessionNode,
     role: string,
@@ -1183,6 +1606,11 @@ export class SessionStore {
   private beginTurn(node: SessionNode): void {
     if (node.turnStart || this.isReplayingTree(node.id)) return;
     node.turnStart = turnStart(node.plans, node.usage);
+    // #88: suggestions answer the last turn; agents withdraw them on a new prompt, but not all do.
+    if (node.promptSuggestions) {
+      node.promptSuggestions = undefined;
+      this.changed(node.id, 'suggestions');
+    }
   }
 
   /** The turn-end item, with the turn's walkthrough (#73) when the turn did work. Replayed turns get none. */
@@ -1209,8 +1637,25 @@ export class SessionStore {
 
   private pushTranscript(node: SessionNode, item: TranscriptItem): void {
     node.transcript.push(item);
+    if (item.kind === 'toolCall') this.restoreSentFiles(node, item.toolCallId);
+    this.limitTranscript(node);
+  }
+
+  private limitTranscript(node: SessionNode): void {
     if (node.transcript.length > this.maxTranscript)
       node.transcript.splice(0, node.transcript.length - this.maxTranscript);
+  }
+
+  /** A replayed tool call (#187): the `send_file` items that followed it go back after it. */
+  private restoreSentFiles(node: SessionNode, toolCallId: string): void {
+    const stash = this.sentFilesStash.get(node.id);
+    if (!stash) return;
+    const keep: SentFilesItem[] = [];
+    for (const item of stash)
+      if (item.afterToolCallId === toolCallId) node.transcript.push(item);
+      else keep.push(item);
+    if (keep.length) this.sentFilesStash.set(node.id, keep);
+    else this.sentFilesStash.delete(node.id);
   }
 
   private recompute(id: string): void {
@@ -1275,6 +1720,7 @@ export class SessionStore {
     this.treeEmitter.dispose();
     this.recordEmitter.dispose();
     this.toolCallEmitter.dispose();
+    this.quotaSourceEmitter.dispose();
   }
 }
 

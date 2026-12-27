@@ -6,7 +6,7 @@
  * computed once per block object. Blocks are held weakly: images leave memory with their session.
  */
 import { createHash } from 'node:crypto';
-import { imageDataUri } from './webview/images';
+import { audioDataUri, imageDataUri } from './webview/images';
 
 /** Dead references are swept after this many new keys. */
 const SWEEP_EVERY = 64;
@@ -20,6 +20,14 @@ export class ImageRegistry {
 
   /** The key of an image block with valid data of an accepted type; undefined otherwise. */
   key(block: Record<string, unknown>): string | undefined {
+    return this.register(block)?.key;
+  }
+
+  /**
+   * Like `key`, and whether the data is new: no live block had this content before (#187: a thumbnail read again
+   * after it left its cache needs no re-render when its data is still here).
+   */
+  register(block: Record<string, unknown>): { key: string; fresh: boolean } | undefined {
     let key = this.keys.get(block);
     if (key === undefined) {
       key = contentKey(block);
@@ -27,11 +35,12 @@ export class ImageRegistry {
     }
     if (!key) return undefined;
     // The block the key points at may be gone (replaced by a re-sent copy): point it at this live one.
-    if (!this.blocks.get(key)?.deref()) {
+    const fresh = !this.blocks.get(key)?.deref();
+    if (fresh) {
       this.blocks.set(key, new WeakRef(block));
       if (++this.added % SWEEP_EVERY === 0) this.sweep();
     }
-    return key;
+    return { key, fresh };
   }
 
   /** The image behind a key, while a block with its content is alive. */
@@ -49,14 +58,18 @@ export class ImageRegistry {
   }
 }
 
-/** `img-<type>-<hash>` for an acceptable image block; '' otherwise. */
+/**
+ * `img-<type>-<hash>` for an acceptable image block, `aud-<type>-<hash>` for inline audio (#188: audio data takes the
+ * same path to the webview); '' otherwise.
+ */
 function contentKey(block: Record<string, unknown>): string {
   const { data, mimeType } = block;
-  if (typeof data !== 'string' || typeof mimeType !== 'string' || !imageDataUri(mimeType, data))
-    return '';
-  const type = mimeType.toLowerCase().replace(/^image\//, '');
+  if (typeof data !== 'string' || typeof mimeType !== 'string') return '';
+  const image = imageDataUri(mimeType, data) !== undefined;
+  if (!image && !audioDataUri(mimeType, data)) return '';
+  const type = mimeType.toLowerCase().replace(/^(image|audio)\//, '');
   const hash = createHash('sha256').update(data).digest('base64url').slice(0, 22);
-  return `img-${type}-${hash}`;
+  return `${image ? 'img' : 'aud'}-${type}-${hash}`;
 }
 
 /**

@@ -15,7 +15,7 @@ graph, diff and multi-diff editors, Explorer, Source Control) instead of copying
 
 - **Sessions panel** (primary side bar): every session with its state (running, needs you, new result,
   stopped, disconnected), harness, model, mode and usage. Click a session to select it, double-click to open
-  its chat. You can pin, archive, group, filter and rename sessions.
+  its chat. You can archive, group, filter and rename sessions.
   <!-- Screenshot placeholder: Sessions panel with groups and status icons. -->
 - **Session Info panel** (secondary side bar): the selected session's branch and base, plans, modified files
   and subagents. Click a file for its diff against the merge-base. You can drill into a subagent that works in
@@ -25,10 +25,12 @@ graph, diff and multi-diff editors, Explorer, Source Control) instead of copying
   messages between subagents. It has a prompt box with slash commands and `@` file attachments, and
   permission and question cards. Subagent tabs are read-only. **Review** asks the agent to review the
   uncommitted changes, the branch against its base, one commit or a file, and shows the findings as cards with
-  file links and **Ask agent to fix**.
+  file links and a fix button on each; tick several and **Fix Selected**, or **Fix All** in one prompt.
 - **Prompt Library**: type `//` at the start of the prompt box to pick a saved prompt; Enter sends it, Tab puts it
   in the box. Prompts can differ per agent (Claude, Codex, Antigravity …) and use variables such as `{{branch}}`,
-  `{{commit}}` and `{{file}}`. Sunbeam ships review prompts (used by the Review actions) that you can edit. Manage
+  `{{commit}}` and `{{file}}`. Sunbeam ships review prompts (used by the Review actions) and prompts for common
+  slash commands (`/debug`, `/grill-me`, `/security-review` …) that you can edit. A `/command` the agent does not
+  offer sends the prompt of the same name instead (setting `sunbeam.prompts.slashCommandFallback`). Manage
   them in the **Prompt Library** view; your prompts sync with Settings Sync, and a repository can share its own in
   `.sunbeam/prompts/`.
 - **From anywhere in VS Code**: **Fix with Sunbeam** on errors and warnings (the lightbulb), **Add to Chat** on
@@ -65,6 +67,37 @@ login methods.
 
 `npx` harnesses need Node.js on your `PATH`. Run **Sunbeam: Show Harnesses** to see what each
 harness resolves to.
+
+### Manage Harnesses
+
+**Sunbeam: Manage Harnesses** (also in the AI Sessions `…` menu, and the gear next to the Harness selector in
+**New Session**) opens a tab with two sections:
+
+- **Configured Harnesses:** each harness with its source, version and launch. Edit its name, command, arguments,
+  environment (values hidden until you reveal them), working folder, agent instructions, presets and MCP servers
+  (JSON); disable it (it leaves New Session; its sessions still reconnect); reset a built-in or remove an added
+  one; or add a custom command harness.
+- **ACP Registry:** every agent in the registry, with Popular ones first. **Add** puts it in your harnesses and in
+  New Session at once. Legacy agents and agents without a build for your computer are listed last.
+
+Changes go to `sunbeam.harnesses` in your user settings. An added registry agent is an entry like
+`{ "id": "opencode", "registryId": "opencode" }`.
+
+### Manage Presets
+
+**Sunbeam: Manage Presets** (also in the AI Sessions `…` menu, below Manage Harnesses) lists each harness's start
+presets on the left; select one to edit it on the right (name, description, model, effort, mode and other settings,
+startup commands, Remote Control). Drag your own presets to change their order in New Session. **Start Session**
+opens New Session filled in with the preset. At the top you choose:
+
+- **The default preset**: New Session opens with it filled in (`sunbeam.defaultPreset`). Sunbeam will also use it
+  when it starts a session for you.
+- **Code reviews run on**: **Run With…** on the Review button lists these presets first, and runs on it straight
+  away when there is only one (`sunbeam.reviewPresets`).
+
+Each harness also has a **When picked in New Session** choice: the preset selected whenever you pick that harness
+(`sunbeam.harnessDefaultPresets`). Model, effort and mode can be edited once Sunbeam has loaded the agent's settings.
+Presets go to `sunbeam.harnesses` in your user settings.
 
 ### Custom and local-model harnesses
 
@@ -150,7 +183,8 @@ built-in **Remote Control** preset (`/remote-control`, sent again after a reconn
   Dictation, Windows voice typing), which types into the prompt. Audio goes wherever your system's dictation sends
   it (on the device for many languages on current macOS and Windows; see your system's settings). Sunbeam never
   sees the audio. On macOS the mic button needs VS Code to be allowed under Privacy & Security → Accessibility;
-  without it, start Dictation with its shortcut (by default, press Fn or 🌐 twice). Linux has no built-in dictation.
+  without it, press your Dictation shortcut (System Settings → Keyboard → Dictation) or use Edit → Start
+  Dictation. Linux has no built-in dictation.
 
 ## Development
 

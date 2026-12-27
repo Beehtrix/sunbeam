@@ -150,12 +150,41 @@ suite('Git integration and links (integration, temp repositories)', function () 
       [['x.txt', 'M']],
       'a deleted untracked file leaves the list immediately',
     );
-    git(onBase, 'push', '-q', 'origin', 'main');
-    await until(
-      () => api.git.branchChanges(S2),
-      (c) => c?.length === 0,
-      'an empty list after push',
-    );
+    // Sunbeam's own ref watcher reports ref changes (#170); it does not depend on the window's focus the way the
+    // Git extension's refresh does. Compared by real path: the temporary folder may sit behind a symlink (macOS).
+    const onBaseReal = await fs.realpath(onBase);
+    let refEvents = 0;
+    const sub = api.git.onDidChangeRefs((root) => {
+      void fs.realpath(root).then((r) => {
+        if (r === onBaseReal) refEvents++;
+      });
+    });
+    const refEventsAbove = (n: number, what: string) =>
+      until(
+        () => Promise.resolve(refEvents),
+        (c) => c > n,
+        what,
+      );
+    try {
+      git(onBase, 'push', '-q', 'origin', 'main');
+      // At once: the upstream commit comes from git, not from the Git extension's cached state (#170).
+      assert.deepEqual(await api.git.branchChanges(S2), [], 'an empty list right after push');
+      await refEventsAbove(0, 'a ref change event after push');
+      // A ref-only change, once the push's events have settled: nothing but the remote-tracking ref moves, so only
+      // the ref watcher can report it.
+      await new Promise((r) => setTimeout(r, 500));
+      const before = refEvents;
+      git(onBase, 'update-ref', 'refs/remotes/origin/main', first);
+      await refEventsAbove(before, 'a ref change event after update-ref');
+      assert.deepEqual(
+        (await api.git.branchChanges(S2))?.map((c) => [path.basename(c.path), c.status]),
+        [['x.txt', 'M']],
+        'unpushed again once the remote-tracking ref moved back',
+      );
+      git(onBase, 'update-ref', 'refs/remotes/origin/main', second);
+    } finally {
+      sub.dispose();
+    }
     assert.deepEqual(await api.git.mergeBase(S2), {
       sha: second,
       source: 'upstream',
@@ -327,17 +356,78 @@ suite('Git integration and links (integration, temp repositories)', function () 
     await api.sessionsPanel.select(S);
     assert.equal(api.infoPanel.provider.showsBranchChanges, true);
     await vscode.commands.executeCommand('sunbeam.info.showAgentChanges');
+    // Back in the agent view, the branch view's letters go (#175): a.txt is committed, so clean in Source Control.
+    assert.deepEqual(
+      (await files()).map(([label]) => label),
+      ['a.txt'],
+    );
+    assert.deepEqual(['a.txt', 'b.txt', 'c.txt', 'u.txt'].map(letter), [
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+
+  test("Modified Files: a commit clears the committed files' status letters (#175)", async () => {
+    // Its own repository: the commit leaves the other tests' repository alone.
+    const dir = path.join(base, 'commit-clears');
+    await fs.mkdir(dir);
+    git(dir, 'init', '-q', '-b', 'main');
+    commitFile(dir, 'x.txt', '1\n', 'one');
+    const S3 = `${S}-commit`;
+    api.store.addSession(record(S3, dir, { baseRef: 'main' }), { connected: false });
+    await waitFor(() => api.store.get(S3)?.branch === 'main', 15_000, 'repository opened');
+    const x = path.join(dir, 'x.txt');
+    const y = path.join(dir, 'y.txt');
+    await fs.writeFile(x, '2\n');
+    await fs.writeFile(y, 'new\n');
+    api.store.recordFileWrite(S3, x);
+    api.store.recordFileWrite(S3, y);
+    api.store.flush();
+    await api.sessionsPanel.select(S3);
+    assert.equal(api.infoPanel.provider.showsBranchChanges, false, 'agent view');
+
+    // Reads the Modified Files rows as the tree does (which sets the letters), then the letters.
+    const letters = async () => {
+      const provider = api.infoPanel.provider;
+      const section = (await provider.getChildren()).find(
+        (e: InfoElement) => e.type === 'section' && e.section === 'files',
+      );
+      assert.ok(section, 'Modified Files section');
+      await provider.getChildren(section);
+      return [x, y].map(
+        (f) => api.infoPanel.decorations.provideFileDecoration(infoFileUri(S3, f))?.badge,
+      );
+    };
+    const until = async (want: (string | undefined)[], what: string) => {
+      const start = Date.now();
+      let got = await letters();
+      while (JSON.stringify(got) !== JSON.stringify(want)) {
+        if (Date.now() - start > 15_000)
+          assert.fail(`Timed out waiting for ${what}: ${JSON.stringify(got)}`);
+        await new Promise((r) => setTimeout(r, 100));
+        got = await letters();
+      }
+    };
+    await until(['M', 'U'], 'letters of the changed files');
+    git(dir, 'add', 'x.txt');
+    git(dir, 'commit', '-q', '-m', 'commit x');
+    await until([undefined, 'U'], 'the committed file without a letter');
   });
 
   test('a branch switch in the repository updates the Info panel', async () => {
     await api.sessionsPanel.select(S);
     const branchRow = async () => {
       const sections = await api.infoPanel.provider.getChildren();
-      const branch = sections.find(
-        (e: InfoElement) => e.type === 'section' && e.section === 'branch',
+      const environment = sections.find(
+        (e: InfoElement) => e.type === 'section' && e.section === 'environment',
       );
-      if (!branch) return undefined;
-      const [row] = await api.infoPanel.provider.getChildren(branch);
+      if (!environment) return undefined;
+      // The branch row comes first in Environment (#203).
+      const row = (await api.infoPanel.provider.getChildren(environment)).find(
+        (e) => e.type === 'branch',
+      );
       return row ? (await api.infoPanel.provider.getTreeItem(row)).label : undefined;
     };
     assert.equal(await branchRow(), 'feature');

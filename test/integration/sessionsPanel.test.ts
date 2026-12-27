@@ -5,6 +5,7 @@ import { type PermissionOutcome } from '../../src/acp/types';
 import { type SunbeamApi } from '../../src/extension';
 import { type SessionsElement } from '../../src/views/SessionsTreeProvider';
 import { MemorySink, ScriptedBroker, waitFor } from '../support/fakes';
+import { infoRows, infoSection, settingsRows } from '../support/infoTree';
 import { codiconOf } from '../support/treeIcons';
 import { mockLaunch } from '../support/mockAgent';
 import { FormDriver } from '../support/newSessionForm';
@@ -42,11 +43,11 @@ suite('Sessions panel (integration)', () => {
 
   const provider = () => api.sessionsPanel.provider;
   const sessionItem = (id: string) => provider().getTreeItem(provider().sessionElement(id));
-  /** The rows under the session's Config node (#103). */
-  const fieldItems = (id: string) =>
-    provider()
-      .getChildren(provider().configElement(id))
-      .map((e) => provider().getTreeItem(e));
+  /** The session's Settings rows in Session Info (#203). */
+  const fieldItems = async (id: string) => {
+    api.store.flush();
+    return (await settingsRows(api.infoPanel.provider, id)).map((r) => r.item);
+  };
   const idOf = (e: SessionsElement | undefined) =>
     e && e.type !== 'group' ? e.sessionId : undefined;
   const iconId = codiconOf;
@@ -83,18 +84,10 @@ suite('Sessions panel (integration)', () => {
     };
     await config().update(
       'harnesses',
-      [
-        harness('mock-panel', 'panel-v1'),
-        harness('mock-child', 'panel-child'),
-        harness('mock-quota', 'quota'),
-      ],
+      [harness('mock-panel', 'panel-v1'), harness('mock-child', 'panel-child')],
       vscode.ConfigurationTarget.Global,
     );
-    await waitFor(
-      () => !!api.registry.get('mock-child') && !!api.registry.get('mock-quota'),
-      5000,
-      'panel harnesses',
-    );
+    await waitFor(() => !!api.registry.get('mock-child'), 5000, 'panel harnesses');
   });
 
   suiteTeardown(async () => {
@@ -115,7 +108,7 @@ suite('Sessions panel (integration)', () => {
       'sunbeam.closeSession',
       'sunbeam.deleteSession',
       'sunbeam.showArchived',
-      'sunbeam.refreshQuota',
+      'sunbeam.quota.refresh',
       'revealInExplorer',
       'vscode.openFolder',
     ]) {
@@ -145,93 +138,52 @@ suite('Sessions panel (integration)', () => {
     assert.equal(api.chat.panelFor(id)?.title, folderName, 'chat tab too');
     assert.equal(iconId(item), 'pass-filled', 'finished turn not seen yet');
 
-    const children = provider().getChildren(provider().sessionElement(id));
     assert.deepEqual(
-      children.map((e) => e.type),
-      ['config'],
-      '#103: a Config node; no Subagents node without subagents',
+      provider().getChildren(provider().sessionElement(id)),
+      [],
+      '#203: no Config node (settings are in Session Info); no Subagents node without subagents',
     );
-    const config = provider().getTreeItem(children[0]!);
-    assert.equal(config.label, 'Config');
-    assert.equal(config.collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
-    assert.deepEqual(config.iconPath, new vscode.ThemeIcon('settings-gear'));
-    assert.equal(provider().getParent(children[0]!), provider().sessionElement(id));
-    const fields = fieldItems(id);
-    assert.equal(provider().getParent(provider().getChildren(children[0])[0]!), children[0]);
+    const fields = await fieldItems(id);
     assert.deepEqual(
       fields.map((f) => f.label),
-      [workspace, 'Opus (High)', 'Default', '54k / 200k (27%) · —', 'Other Settings'],
-      '#36, #98: values with icons; no Session ID, Speed, Model Config or Thought Level rows',
+      ['Opus (High)', 'Default', 'Fast mode', 'Agent Instructions'],
+      '#36, #98, #203, #216, #218: values with icons, then the further options (no Other Settings row); the ' +
+        'working directory and Context are under Environment',
     );
     assert.deepEqual(
       fields.map((f) =>
         f.iconPath instanceof vscode.ThemeIcon ? f.iconPath.id : typeof f.iconPath,
       ),
-      ['folder', 'hubot', 'play', 'pie-chart', 'settings-gear'],
+      ['hubot', 'play', 'gear', 'gear'],
       'codicons on every row, so all sessions line up (#100); robot for every agent (#99)',
     );
-    assert.equal(
-      fields[0]?.resourceUri,
-      undefined,
-      '#100: with a resourceUri VS Code draws the file icon theme folder, which Seti lacks',
-    );
-    assert.equal(
-      fields[4]?.description,
-      '2',
-      'Speed and Agent Instructions (#55; this mock does not support them) are under Other Settings',
-    );
-    assert.match(fields[4].tooltip as string, /Agent Instructions: Not supported by agent/);
-    assert.equal(fields[4].accessibilityInformation, undefined, 'named rows need no extra label');
-  });
-
-  test('Account Limits row: summary, one child per meter, quota/status_update, refresh (#51)', async () => {
-    const id = await startViaNewSession('mock-quota');
-    const limitsItem = () => fieldItems(id).find((f) => f.label === 'Account Limits');
-    await waitFor(
-      () => {
-        api.store.flush();
-        return !!limitsItem();
-      },
-      5000,
-      'Account Limits row',
-    );
-    assert.equal(limitsItem()?.collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
-    assert.deepEqual(limitsItem()?.iconPath, new vscode.ThemeIcon('dashboard'), '#100');
-    assert.equal(
-      limitsItem()?.description,
-      'Extra usage · Spend cap unavailable (_paused) · $12.50 / $50.00',
-      'the pool that cannot be used (unknown state) is the most constrained',
-    );
-    const limitsElement = provider()
-      .getChildren(provider().configElement(id))
-      .find((e) => e.type === 'field' && e.field === 'limits');
-    assert.ok(limitsElement);
-    const meters = () =>
-      provider()
-        .getChildren(limitsElement)
-        .map((e) => provider().getTreeItem(e));
     assert.deepEqual(
-      meters().map((m) => [m.label, iconId(m)]),
+      fields.map((f) => f.id),
       [
-        ['Plan usage · 5-hour limit', 'dashboard'],
-        ['Plan usage · 7 days', 'warning'],
-        ['Extra usage · Spend cap', 'error'],
+        ...['model', 'mode'].map((k) => `${id}/settings/${k}`),
+        `${id}/settings/other/fast`,
+        `${id}/settings/instructions`,
       ],
+      'stable ids, so expansion survives refreshes',
     );
-    assert.equal(provider().getParent(provider().getChildren(limitsElement)[0]!), limitsElement);
-
-    await api.sessions.prompt(id, 'spend it all');
-    await waitFor(
-      () => {
-        api.store.flush();
-        return meters().length === 1;
-      },
-      5000,
-      'quota/status_update replaces the snapshot',
+    assert.deepEqual(
+      fields[0]?.command?.arguments,
+      [id, 'model'],
+      'a click opens the Change QuickPick',
     );
-    assert.equal(limitsItem()?.description, '5-hour limit exhausted · 100%');
-    await vscode.commands.executeCommand('sunbeam.refreshQuota', limitsElement);
-    assert.equal(api.store.getSession(id)?.quota?.pools.length, 1);
+    assert.equal(fields[0].contextValue, 'sunbeam.field.model effort', 'Change Effort… applies');
+    const context = (await infoRows(api.infoPanel.provider, infoSection(id, 'environment'))).at(
+      -1,
+    )?.item;
+    assert.equal(context?.label, '54k / 200k (27%) · —', 'Context, last under Environment (#216)');
+    assert.equal(iconId(context), 'pie-chart');
+    assert.equal(context.id, `${id}/environment/context`);
+    assert.deepEqual(
+      fields[2]?.command?.arguments,
+      [id, 'fast'],
+      'an option row opens its Change QuickPick',
+    );
+    assert.equal(fields[3]?.description, 'Not supported by agent', 'Agent Instructions (#55)');
   });
 
   test('changing Model via the QuickPick sends session/set_config_option and the row updates', async () => {
@@ -246,7 +198,11 @@ suite('Sessions panel (integration)', () => {
     );
     assert.equal(api.chat.panelFor(id)?.title, 'Try another model');
     prompter.pickWith = (items) => items.find((i) => i.label === 'Qwen');
-    await vscode.commands.executeCommand('sunbeam.changeSetting', id, 'model');
+    // The Session Info Model row's click (#203).
+    const click = (await fieldItems(id))[0]?.command;
+    assert.equal(click?.command, 'sunbeam.changeSetting');
+    assert.deepEqual(click.arguments, [id, 'model']);
+    await vscode.commands.executeCommand(click.command, id, 'model');
 
     const shown = prompter.picks.at(-1)!;
     assert.deepEqual(
@@ -254,8 +210,7 @@ suite('Sessions panel (integration)', () => {
       ['Anthropic', 'Local'],
       'groups shown as separators',
     );
-    api.store.flush();
-    const model = fieldItems(id).find((f) =>
+    const model = (await fieldItems(id)).find((f) =>
       f.accessibilityInformation?.label.startsWith('Model: '),
     );
     assert.equal(model?.label, 'Qwen (High)', 'row updated from the response');

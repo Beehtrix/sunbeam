@@ -1,0 +1,145 @@
+/* Quota panel (#183): a side bar view; theme colors only. */
+
+body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size);
+  color: var(--vscode-foreground);
+}
+
+.quota {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 8px 12px 12px 20px;
+}
+
+.empty {
+  margin: 0;
+  color: var(--vscode-descriptionForeground);
+}
+
+.harness h2 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 6px;
+  font-size: 1em;
+  font-weight: 600;
+}
+
+.harness-icon {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.harness-icon img {
+  width: 16px;
+  height: 16px;
+}
+
+/* Light-theme image by default; the dark one in dark and high-contrast themes. */
+.harness-icon img.dark,
+body.vscode-dark .harness-icon img.light,
+body.vscode-high-contrast:not(.vscode-high-contrast-light) .harness-icon img.light {
+  display: none;
+}
+
+body.vscode-dark .harness-icon img.dark,
+body.vscode-high-contrast:not(.vscode-high-contrast-light) .harness-icon img.dark {
+  display: inline;
+}
+
+.muted {
+  font-weight: normal;
+  color: var(--vscode-descriptionForeground);
+}
+
+.harness.disconnected {
+  opacity: 0.55;
+}
+
+.pool {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 8px;
+}
+
+.pool-note {
+  font-size: 0.9em;
+  color: var(--vscode-descriptionForeground);
+}
+
+.meter {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Above the bar: pool name | percent left. Below it: limit label | reset countdown (#186). */
+.meter-line {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.meter-pool,
+.meter-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meter-foot {
+  font-size: 0.9em;
+  color: var(--vscode-descriptionForeground);
+}
+
+.meter-percent {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A neutral track for every state; only the fill carries the color: green, yellow or red (#191). */
+.bar {
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--vscode-foreground) 15%, transparent);
+  overflow: hidden;
+}
+
+.fill {
+  height: 100%;
+  background: var(--vscode-charts-green);
+}
+
+.meter.warning .fill {
+  background: var(--vscode-charts-yellow);
+}
+
+.meter.warning .meter-percent {
+  color: var(--vscode-charts-yellow);
+}
+
+.meter.exceeded .fill {
+  background: var(--vscode-errorForeground);
+}
+
+.meter.exceeded .meter-percent {
+  color: var(--vscode-errorForeground);
+}
+
+.meter.stale .meter-percent {
+  color: var(--vscode-descriptionForeground);
+}
+
+.meter-reset {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}

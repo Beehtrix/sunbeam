@@ -94,7 +94,7 @@ suite('Chat images (integration, #59)', function () {
     assert.equal(rendered(id)?.images?.inline, 4);
     assert.equal(rendered(id)?.images?.stored, 3);
 
-    // Clicking an image opens it in VS Code (a temp file under sunbeam-images).
+    // Clicking the agent's image previews it in VS Code (#187: a file card; a temp file in a private sunbeam-files-* folder).
     api.chat.testClick(id, '.message.agent .image-button');
     await waitFor(
       () =>
@@ -102,7 +102,7 @@ suite('Chat images (integration, #59)', function () {
           .flatMap((g) => g.tabs)
           .some((t) => {
             const input = t.input as { uri?: vscode.Uri } | undefined;
-            return input?.uri?.fsPath.includes(`${path.sep}sunbeam-images${path.sep}`) === true;
+            return input?.uri?.fsPath.includes(`${path.sep}sunbeam-files-`) === true;
           }),
       10_000,
       'image opened in an editor',
@@ -155,6 +155,31 @@ suite('Chat images (integration, #59)', function () {
     );
   });
 
+  test('a paste with text and an image pastes the text only (#145)', async () => {
+    const id = await open('mock-images');
+    // Excel, Word and Finder put text and an image on the clipboard: the image is not attached.
+    api.chat.testPaste(id, [{ name: 'table.png', mimeType: 'image/png', data: ONE_PIXEL }], {
+      'text/plain': 'a\tb\n1\t2',
+      'text/html': '<table></table>',
+    });
+    // A browser's Copy Image: the image with HTML only, which the textarea cannot insert (review).
+    api.chat.testPaste(id, [{ name: 'copied.png', mimeType: 'image/png', data: ONE_PIXEL }], {
+      'text/html': '<img src="https://example.com/copied.png">',
+    });
+    api.chat.testPaste(id, [{ name: 'shot.png', mimeType: 'image/png', data: ONE_PIXEL }]);
+    // Prepared asynchronously: either may attach first.
+    await waitFor(
+      () => rendered(id)?.attachments.length === 2,
+      10_000,
+      'the copied image and the screenshot attached',
+    );
+    assert.deepEqual(
+      [...(rendered(id)?.attachments ?? [])].sort(),
+      ['copied.png', 'shot.png'],
+      'not the image that came with text',
+    );
+  });
+
   test('an agent without image support refuses pasted images with a notice', async () => {
     const id = await open('mock-no-images');
     api.chat.testPaste(id, [{ name: 'image.png', mimeType: 'image/png', data: ONE_PIXEL }]);
@@ -164,6 +189,16 @@ suite('Chat images (integration, #59)', function () {
       'notice shown',
     );
     assert.deepEqual(rendered(id)?.attachments, []);
+  });
+
+  test('Shift+Cmd/Ctrl+V on an agent without image support says so, without reading the clipboard (#145)', async () => {
+    const id = await open('mock-no-images');
+    api.chat.testKey(id, 'V', { shift: true, mod: true });
+    await waitFor(
+      () => rendered(id)?.composerNotice === 'This agent does not accept images.',
+      10_000,
+      'notice shown',
+    );
   });
 
   test('v2: an image prompt goes out as an image block and the echoed user message shows it', async () => {

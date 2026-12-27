@@ -22,6 +22,8 @@ interface ChatHeader {
   subagentOf?: { parentId: string; parentTitle: string } | undefined;
   /** Temporary sessions (#134): "Temporary session for <original> — read-only", and how its run stands. */
   temporaryOf?: { originId: string; originTitle: string; state: string } | undefined;
+  /** Delegate sessions (#29): "Delegate of <caller> — <turn state>, read-only". */
+  delegateOf?: { callerId: string; callerTitle: string; state: string } | undefined;
   /** Top-level sessions that are not connected: why, and whether "Reconnect" is offered (phase 8). */
   connection?: ConnectionBanner | undefined;
 }
@@ -76,6 +78,15 @@ export interface ComposerPrompt {
   description: string;
   /** Where it comes from, for the details pane: Built-in, User or Repository. */
   source: string;
+  /** #248: why it cannot run in this session now (a `{{reviewPresets}}` prompt without delegation). */
+  unavailable?: string | undefined;
+}
+
+/** #248: the composer's Review Branch Committee button. */
+export interface CommitteeButton {
+  enabled: boolean;
+  /** The tooltip: the reviewer count, or why it is disabled. */
+  title: string;
 }
 
 interface ChatComposer {
@@ -98,6 +109,15 @@ interface ChatComposer {
   canSteer: boolean;
   /** The agent accepts images (#59): pasted and dropped images become attachments. */
   acceptsImages: boolean;
+  /** #248: the Review Branch Committee button. */
+  committee: CommitteeButton;
+  /**
+   * #88: follow-up prompts the agent suggests, most likely first: only while idle and connected, and when
+   * `sunbeam.chat.promptSuggestions` is on. The empty input shows one as grey text; Tab takes it (#291).
+   */
+  promptSuggestions: string[];
+  /** #88: changes with every suggestion update the agent sends (also a list identical to the last). */
+  promptSuggestionsSeq: number;
 }
 
 export interface QueuedPromptView {
@@ -128,6 +148,8 @@ export type ToolBlock =
       overlap: boolean;
     }
   | ({ type: 'image' } & ImageView)
+  /** A file the agent returned (#187): a link, an embedded resource or an image, as a card with actions. */
+  | { type: 'file'; card: FileCardView }
   /** `lines`: compact unified diff, each prefixed with ' ', '+', '-' or '@' (hunk header). */
   | {
       type: 'diff';
@@ -198,6 +220,8 @@ export type ReviewPart =
       kind: 'finding';
       /** Index among the item's findings; the host resolves it again for links and fixes. */
       index: number;
+      /** The finding's content fingerprint (#164), sent back with fix requests so a changed finding is refused. */
+      key: string;
       /** Badge text: `P1`, `Important`, `Nit`. */
       severity: string;
       level: 'high' | 'medium' | 'low';
@@ -207,7 +231,7 @@ export type ReviewPart =
       location: string;
       /** Whether the location is an existing file inside the session's roots (else plain text). */
       link: boolean;
-      /** Whether "Ask agent to fix" applies: top-level sessions only (subagents take no prompts). */
+      /** Whether the fix button, selection and Fix All apply: top-level sessions only (subagents take no prompts). */
       fixable: boolean;
     };
 
@@ -221,6 +245,86 @@ export interface ImageView {
   bytes?: number | undefined;
 }
 
+/**
+ * Where a file card's content lives (#187). `file`: a local path; `remote`: an http(s) link, opened in the browser
+ * only on click; `link`: any other URI, which can only be copied; `embedded`: content carried in the message
+ * (an embedded resource or image data), `available: false` when it was not kept (after a reload).
+ */
+type FileCardSource = 'file' | 'remote' | 'link' | 'embedded';
+
+/** What a file card shows (#187). Actions name the card by its item id and `index`. */
+export interface FileCardView {
+  /** The card's position among its item's file cards. */
+  index: number;
+  /** What the card shows of its source (`fileSourceRef`, #210), sent back with its actions. */
+  ref: string;
+  name: string;
+  source: FileCardSource;
+  /** Codicon by type. */
+  icon: string;
+  /** The path (relative to the session's folder when inside it) or the URI; shown under the name. */
+  detail?: string | undefined;
+  mimeType?: string | undefined;
+  bytes?: number | undefined;
+  /** Markdown: Preview opens the Markdown preview. */
+  markdown?: boolean | undefined;
+  /**
+   * Media VS Code's previews cannot play (`.mov`, `.m4v` #189; `.opus`, `.m4a`, `.aac`, `.flac` #188): the card also
+   * offers Open in Default App.
+   */
+  defaultApp?: boolean | undefined;
+  /** A local file outside the session's folders: opening it asks first, and no thumbnail is read. */
+  outside?: boolean | undefined;
+  /** A local file that is gone (moved or deleted). */
+  missing?: boolean | undefined;
+  /** Embedded content that was not kept (after a reload): nothing to open or save. */
+  unavailable?: boolean | undefined;
+  /** Larger than the inline limit (`sunbeam.chat.inlineContentLimit`): no thumbnail or inline text. */
+  tooLarge?: boolean | undefined;
+  /** An image's thumbnail. */
+  image?: ImageView | undefined;
+  /**
+   * Audio the chat plays inline (#188): embedded audio, or a local file inside the session's folders, within the
+   * limit. Its data comes by key like an image's.
+   */
+  audio?: ImageView | undefined;
+  /** Embedded text shown inline (within the limit); on a `send_file` card also a local text file's start (#241). */
+  text?: string | undefined;
+  /** A `send_file` card (#241): how it shows its content inline, large, instead of a thumbnail or "Content". */
+  preview?: FilePreviewKind | undefined;
+  /** `text` is the start of a larger file (`PREVIEW_TEXT_MAX_BYTES`, #241). */
+  truncated?: boolean | undefined;
+  /**
+   * An HTML preview's local images (#243): `<img src>` as written → image key. Images not listed are not shown
+   * (remote, outside the session's folders, over the limit or budget).
+   */
+  htmlImages?: Record<string, string> | undefined;
+  /**
+   * A preview whose text was left out (#241 review): its item or chat already carries as much preview text as it
+   * may (`PREVIEW_ITEM_MAX_CHARS`, `PREVIEW_CHAT_MAX_CHARS`).
+   */
+  previewOmitted?: boolean | undefined;
+}
+
+/** How a `send_file` card shows its content (#241). */
+export type FilePreviewKind = 'image' | 'markdown' | 'text' | 'html';
+
+/** A file in an agent message (#187), shown at character `at` of its text. */
+export interface MessageFile {
+  at: number;
+  card: FileCardView;
+}
+
+export type FileCardAction =
+  | 'preview'
+  | 'open'
+  | 'openSide'
+  | 'openDefault'
+  | 'saveAs'
+  | 'revealExplorer'
+  | 'revealOs'
+  | 'copyPath';
+
 export type ChatItem = { id: string } &
   /** `steered`: sent into the running turn (#84). */
   (
@@ -231,6 +335,8 @@ export type ChatItem = { id: string } &
         /** Attached images (#59). */
         images?: ImageView[] | undefined;
         steered?: boolean | undefined;
+        /** A generated prompt's name (#231): the message shows collapsed under it; a click toggles the text. */
+        title?: string | undefined;
       }
     /** `review`: the answer to a review prompt, split into Markdown and finding cards (#82). */
     | {
@@ -238,8 +344,21 @@ export type ChatItem = { id: string } &
         text: string;
         review?: ReviewPart[] | undefined;
         images?: ImageView[] | undefined;
+        /** Files at their place in the text (#187). */
+        files?: MessageFile[] | undefined;
       }
-    | { kind: 'thought'; text: string; images?: ImageView[] | undefined }
+    | {
+        kind: 'thought';
+        text: string;
+        /** #293: the collapsed line: the latest sentence while thinking, then `Thought for 12s` (or `Thought`). */
+        label: string;
+        /** #293: the turn's latest item while the turn runs: the lightbulb rotates. */
+        streaming: boolean;
+        images?: ImageView[] | undefined;
+        files?: MessageFile[] | undefined;
+      }
+    /** Files an agent sent with the `send_file` tool (#187), with its caption. */
+    | { kind: 'files'; caption?: string | undefined; files: FileCardView[] }
     | {
         kind: 'tool';
         toolCallId: string;
@@ -267,6 +386,8 @@ export type ChatItem = { id: string } &
         otherId?: string | undefined;
         otherTitle: string;
         text: string;
+        /** Between a session and one of its subagents (#260): the card shows collapsed by default. */
+        subagent: boolean;
       }
     | { kind: 'subagent'; childId: string; title: string }
     | { kind: 'notice'; severity: string; title: string; description?: string | undefined }
@@ -355,7 +476,10 @@ export interface ChatView {
   composer: ChatComposer;
   /** Pending request cards to answer, oldest first (for "scroll to the card"). */
   pendingKeys: string[];
-  /** `sunbeam.chat.showToolCalls` (#81): false folds each run of tool calls into one line. */
+  /**
+   * `sunbeam.chat.showToolCalls` (#81, #231, #233): true folds each run of tool calls into one line that expands to
+   * its cards; false hides them, without a placeholder. Permission requests waiting for an answer stay.
+   */
   showToolCalls: boolean;
   /** `sunbeam.chat.showWalkthroughs` (#120): false hides the walkthrough cards, without a placeholder. */
   showWalkthroughs: boolean;
@@ -373,17 +497,51 @@ export interface RenderedItem {
   text: string;
   /**
    * Tool calls, walkthroughs (#73) and plans (#122): whether the card body is open. Answered elicitations: whether the Q&A is
-   * open (#95).
+   * open (#95). Generated prompts (#231): whether the text is shown.
    */
   expanded?: boolean | undefined;
   /** Tool calls: whether the summary row takes a single line. */
   oneLine?: boolean | undefined;
+  /**
+   * Answered permission requests (#162): how the one-line summary fits. `titleWidth` in px; `outcomeInside`: the
+   * outcome ends within the card; `outcomeTruncated`: it is cut with an ellipsis; `outcomeTooltip`: its hover text.
+   */
+  permissionFit?:
+    | {
+        titleWidth: number;
+        titleInside: boolean;
+        outcomeInside: boolean;
+        outcomeTruncated: boolean;
+        outcomeTooltip: string;
+      }
+    | undefined;
   /** Items drawn as a card: its computed background and border color (#57). */
   cardStyle?: { background: string; borderColor: string } | undefined;
   /**
-   * Tool calls: folded into their group's line (#81). Walkthroughs and plans: hidden by their setting (#120, #122).
+   * Tool calls and answered permission requests: folded into their group's line (#81, #233) or hidden by their
+   * setting (#231). Walkthroughs and plans: hidden by their setting (#120, #122).
    */
   hidden?: boolean | undefined;
+  /**
+   * Thoughts (#293): the collapsed line, whether the bulb is set to rotate (reduced motion may still stop it), and
+   * the computed colors of the bulb and the line.
+   */
+  thought?: { label: string; spinning: boolean; bulbColor: string; labelColor: string } | undefined;
+  /**
+   * Review answers (#164): fix buttons on the cards, selection checkboxes, the selected finding indices, the
+   * Fix All / Fix Selected label (absent without one), whether it waits for the host (absent when not) and how many
+   * host answers (`findingsSent`) the item got (absent before the first).
+   */
+  findings?:
+    | {
+        fixButtons: number;
+        checkboxes: number;
+        selected: number[];
+        batch?: string | undefined;
+        pending?: true | undefined;
+        answers?: number | undefined;
+      }
+    | undefined;
 }
 
 /** Rich Markdown in the transcript (#69, integration tests). */
@@ -404,15 +562,19 @@ export interface RenderedMarkdown {
   cspViolations: string[];
 }
 
-/** A hidden run of tool calls' line (#81, integration tests). */
+/** A run of tool calls' line (#81, #233, integration tests). */
 export interface RenderedToolGroup {
   /** The tool running now, or "N tool calls, M failures". */
   text: string;
   running: boolean;
+  /** Whether the line is an interactive toggle (`role="button"`); false when the run has no foldable cards. */
+  interactive: boolean;
   /** Expanded (#118): its run's cards are shown. */
   expanded: boolean;
-  /** The chevron's direction (#118). */
-  chevron: 'down' | 'right';
+  /** The chevron's direction (#118), or `none` on a non-interactive status line. */
+  chevron: 'down' | 'right' | 'none';
+  /** The line's tooltip text. */
+  tooltip: string;
   /** How often the line's content was rebuilt; a toggle must not rebuild it (the spinner would restart). */
   builds: number;
   /** Takes a single line. */
@@ -434,6 +596,35 @@ export interface RenderedComposerButton {
 }
 
 /** Images in the chat (#59, integration tests). */
+/** A rendered file card (#187), for tests. */
+export interface RenderedFileCard {
+  name: string;
+  source: string;
+  /** What a `fileAction` message for the card carries (#189 review: tests send forged ones). */
+  itemId: string;
+  index: number;
+  ref: string;
+  /** The flags shown (Missing, Outside session folders, …). */
+  flags: string[];
+  /** The `data-action` of each action button, e.g. `file-preview`. */
+  actions: string[];
+  thumbnail: boolean;
+  /** An inline audio player with its data (#188). */
+  audio: boolean;
+  /** A `send_file` preview (#241): `image`, `markdown`, `text` or `html` (#243); absent without one. */
+  preview?: string | undefined;
+  /** The preview's text as shown (Markdown rendered, text cut to its first lines while collapsed). */
+  previewText?: string | undefined;
+  /** Whether the preview offers Show more / Show less. */
+  previewMore?: boolean | undefined;
+  /** An HTML preview's rendered markup (#243): its root element in the shadow root. */
+  previewHtml?: string | undefined;
+  /** An HTML preview root's computed text color (#243): whether the page's styles applied. */
+  previewColor?: string | undefined;
+  /** An HTML preview's host keeps the chat's clipping whatever the page's CSS says (#243). */
+  previewContained?: boolean | undefined;
+}
+
 export interface RenderedImages {
   /** `<img>` elements with a `data:` source, in the transcript (not the composer). */
   inline: number;
@@ -463,6 +654,16 @@ export interface RenderedComposer {
 }
 
 /** A header toggle: tool calls (#81), walkthroughs (#120) (integration tests). */
+/** The header's context usage bar as drawn (integration tests). */
+export interface RenderedUsage {
+  text: string;
+  /** The fill's drawn width, as a percentage of the track's. */
+  fillPercent: number;
+  /** Computed background colors: the fill must differ from the track to be seen. */
+  trackColor: string;
+  fillColor: string;
+}
+
 export interface RenderedHeaderToggle {
   pressed: boolean;
   title: string;
@@ -536,6 +737,8 @@ export interface RenderedScroll {
 
 export type HostMessage =
   | { type: 'snapshot'; view: ChatView; items: ChatItem[] }
+  /** The answer to `fixFindings` (#164): whether the findings went to the session (else the request was refused). */
+  | { type: 'findingsSent'; itemId: string; sent: boolean }
   /** `order`: all item ids in order (only when it changed); `items`: new or changed items. */
   | { type: 'update'; view: ChatView; items: ChatItem[]; order?: string[] | undefined }
   | { type: 'attachments'; attachments: AttachmentView[] }
@@ -565,7 +768,8 @@ export type HostMessage =
   | { type: 'promptNotUsed' }
   | { type: 'gone'; reason: string }
   /** Test mode only: click the first element matching `selector`, or type into the composer. */
-  | { type: 'testClick'; seq: number; selector: string }
+  /** `detail`: a click of a multi-click gesture (2 = the second click of a double click); else `element.click()`. */
+  | { type: 'testClick'; seq: number; selector: string; detail?: number | undefined }
   | { type: 'testInput'; seq: number; text: string }
   /** Test mode only: scroll the transcript like a user would. */
   | { type: 'testScroll'; seq: number; to: 'top' | 'bottom' }
@@ -577,11 +781,18 @@ export type HostMessage =
       shift?: boolean | undefined;
       /** Cmd (macOS) / Ctrl held. */
       mod?: boolean | undefined;
+      /** Alt / Option held (#291). */
+      alt?: boolean | undefined;
+      /** The physical key (`KeyboardEvent.code`), e.g. `BracketRight` (#291). */
+      code?: string | undefined;
     }
   | { type: 'testHover'; seq: number; selector: string }
   | { type: 'testWidth'; seq: number; width?: number | undefined }
-  /** Test mode only (#59): paste image files into the composer, or drop files / VS Code URIs onto it. */
-  | { type: 'testPaste'; seq: number; files: TestFile[] }
+  /**
+   * Test mode only (#59): paste image files (and clipboard data by MIME type, #145) into the composer, or drop files /
+   * VS Code URIs onto it.
+   */
+  | { type: 'testPaste'; seq: number; files: TestFile[]; data?: Record<string, string> | undefined }
   | { type: 'testDrop'; seq: number; files?: TestFile[] | undefined; uris?: string[] | undefined };
 
 /** A file for `testPaste` / `testDrop` (#59): base64 contents. */
@@ -615,6 +826,10 @@ export type WebviewMessage =
   | { type: 'editPrompt'; text: string }
   /** The mic button (#89, #128): start the OS dictation (the input has the focus). */
   | { type: 'dictate' }
+  /** The Reset button (#180): a new session takes this one's place; `draft` (the composer's text) moves along. */
+  | { type: 'resetSession'; draft: string }
+  /** Unsent composer draft mirrored to the host so replacing an un-deserialized tab keeps it (#281). */
+  | { type: 'draft'; text: string }
   | { type: 'removeAttachment'; id: string }
   /** A pasted or dropped image (#59), already downscaled: base64 `data`; `uri` for a file from the Explorer. */
   | { type: 'attachImage'; name: string; mimeType: string; data: string; uri?: string | undefined }
@@ -622,6 +837,11 @@ export type WebviewMessage =
   | { type: 'dropUris'; uris: string[] }
   /** Open an inline image (#59) in VS Code's image preview. */
   | { type: 'openImage'; mimeType: string; data: string }
+  /**
+   * A file card's action (#187); `index` and `ref` are the card's `FileCardView.index` and `.ref`: the host refuses
+   * the action if the card now resolves to something else (#210).
+   */
+  | { type: 'fileAction'; itemId: string; index: number; ref: string; action: FileCardAction }
   /** A queued prompt: move it back into the composer, or drop it. */
   | { type: 'editQueued'; id: string }
   | { type: 'removeQueued'; id: string }
@@ -630,16 +850,24 @@ export type WebviewMessage =
   | { type: 'openShellChange'; toolCallId: string; index: number }
   /** Link `index` of a tool call's title; the host re-resolves and re-checks the path. */
   | { type: 'openTitlePath'; toolCallId: string; index: number }
-  /** A review finding's location, or "Ask agent to fix" (#82): finding `index` of agent item `itemId`. */
+  /** A review finding's location, or its fix button (#82, #164): finding `index` of agent item `itemId`. */
   | { type: 'openFinding'; itemId: string; index: number }
   /** A changed file of a walkthrough (#73): diff vs merge-base. */
   | { type: 'openTurnFile'; itemId: string; index: number }
-  | { type: 'fixFinding'; itemId: string; index: number }
+  /** `key`: the finding's rendered fingerprint (#164); the host refuses the request when it no longer matches. */
+  | { type: 'fixFinding'; itemId: string; index: number; key: string }
+  /**
+   * Fix All (no `indices`) or Fix Selected (#164): findings of agent item `itemId`, in one prompt. `keys`: the
+   * rendered fingerprints, one per index (Fix All: one per finding, in card order); any mismatch refuses it.
+   */
+  | { type: 'fixFindings'; itemId: string; indices?: number[]; keys: string[] }
   /** A temporary session's card (#134): open its chat, or cancel its run. */
   | { type: 'openTemporary'; itemId: string }
   | { type: 'cancelTemporary'; itemId: string }
-  /** The composer's Review button (#82): the host asks which review to run. */
+  /** The composer's Review button (#82): Review branch (#248). */
   | { type: 'review' }
+  /** The composer's Review Branch Committee button (#248). */
+  | { type: 'reviewCommittee' }
   /**
    * A Prompt Library prompt picked after `//` (#131): Enter sends it with the attachments (`send`), Tab puts its
    * text into the composer. The typed text stays until the host has the prompt's text (it may ask for a commit or
@@ -684,10 +912,14 @@ export type WebviewMessage =
       composerEnabled: boolean;
       /** Text of the queued prompts, oldest first. */
       queued: string[];
+      /** #291: the agent's suggestion shown as grey text in the empty input; '' when none. */
+      promptSuggestion: string;
       banner: string;
       scroll: RenderedScroll;
       /** Header settings as `Label: value` (#37). */
       settings: string[];
+      /** The header's context usage bar; undefined when hidden. */
+      usage?: RenderedUsage | undefined;
       theme: RenderedTheme;
       toolGroups: RenderedToolGroup[];
       toolToggle?: RenderedHeaderToggle | undefined;
@@ -706,13 +938,19 @@ export type WebviewMessage =
       input: string;
       /** The composer's input has the focus (#128: the OS dictation types into it). */
       inputFocused: boolean;
+      /** The caret's offset in the input (#291). */
+      inputCaret: number;
       inputHint: string;
       attachments: string[];
       /** The notice under the composer (#59; empty when none). */
       composerNotice?: string | undefined;
       /** Inline images (#59): shown with their data, and placeholders without it. */
       images?: RenderedImages | undefined;
+      /** File cards (#187), in transcript order. */
+      fileCards?: RenderedFileCard[] | undefined;
       /** Buttons without a hover tooltip (#108); should be empty. */
       untitledButtons: string[];
+      /** Item ids the webview keeps review state for (#164): fix controls, selection, pending fixes, answers. */
+      findingState: string[];
       markdown?: RenderedMarkdown | undefined;
     };

@@ -15,7 +15,20 @@ export function renderMarkdown(text: string, onCopy: (code: string) => void): HT
   installMathCopy();
   const fragment = DOMPurify.sanitize(markdownToHtml(text), {
     RETURN_DOM_FRAGMENT: true,
-    FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'iframe'],
+    // Media only through the file cards' players (#278 review): the CSP's `media-src data:` would play these too.
+    FORBID_TAGS: [
+      'style',
+      'form',
+      'input',
+      'button',
+      'textarea',
+      'select',
+      'iframe',
+      'audio',
+      'video',
+      'source',
+      'track',
+    ],
     FORBID_ATTR: ['style'],
   });
   const root = h('div', { class: 'markdown' });
@@ -48,6 +61,7 @@ export function renderMarkdown(text: string, onCopy: (code: string) => void): HT
 export function renderCode(
   segments: readonly { lang: string; text: string }[],
   onCopy: (code: string) => void,
+  copy: { title: string; text?: string | undefined } = { title: 'Copy command' },
 ): HTMLElement {
   const fragment = DOMPurify.sanitize(highlightedCodeHtml(segments), {
     RETURN_DOM_FRAGMENT: true,
@@ -58,7 +72,7 @@ export function renderCode(
   const pre = root.querySelector('pre');
   if (pre) {
     pre.classList.add('code-block');
-    pre.prepend(copyButton('Copy command', segments.map((s) => s.text).join(''), onCopy));
+    pre.prepend(copyButton(copy.title, copy.text ?? segments.map((s) => s.text).join(''), onCopy));
   }
   return root;
 }

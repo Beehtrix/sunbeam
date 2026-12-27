@@ -1,5 +1,11 @@
+import type { McpSelection } from '../mcp/mcpServers';
 import { toText } from '../util/text';
-import { type ConfigCategory, type ConfigOption, type SessionNode } from './types';
+import {
+  type ConfigCategory,
+  type ConfigOption,
+  type SessionNode,
+  type SessionRecord,
+} from './types';
 
 /** Synthetic option ID used when legacy session modes stand in for a `mode` config option. */
 export const LEGACY_MODE_OPTION_ID = '__legacy_mode';
@@ -86,6 +92,24 @@ export function modelLabel(node: SessionNode): string | undefined {
 }
 
 /**
+ * The Sessions row's speed tag (#88): the label of the `speed` option's value when it is faster than the
+ * default. Booleans: `true` means faster (ACP), shown as "Fast", like a select's `on`. Selects list values slowest
+ * first (ACP), so the first choice, `off` and `default` show nothing; other option types show nothing.
+ */
+export function speedTag(node: SessionNode): string | undefined {
+  const view = getConfig(node, 'speed');
+  if (!view) return undefined;
+  const { option } = view;
+  if (option.type === 'boolean') return option.currentValue === true ? 'Fast' : undefined;
+  if (option.type !== 'select') return undefined;
+  const value = toText(option.currentValue);
+  if (!value || value === 'off' || value === 'default') return undefined;
+  if (option.choices[0]?.value === value) return undefined;
+  // Claude Agent's select form of Fast mode (`off` / `on`, for clients without boolean options).
+  return value === 'on' ? 'Fast' : view.currentLabel;
+}
+
+/**
  * The mode after the current one (#62, Shift+Tab in the composer): the `mode`-category select option, or legacy
  * modes, wrapping around. Undefined when there is no mode with at least two choices.
  */
@@ -97,4 +121,27 @@ export function nextMode(node: SessionNode): { optionId: string; value: string }
   const at = choices.findIndex((c) => c.value === toText(currentValue));
   const next = choices[(at + 1) % choices.length];
   return next && { optionId: id, value: next.value };
+}
+
+/** #212: the settings a session was started with from New Session, if well-formed (records come from storage). */
+export function recordStartConfig(
+  record: SessionRecord,
+): { configId: string; value: string | boolean }[] | undefined {
+  const raw: unknown = record.startConfigOptions;
+  if (!Array.isArray(raw)) return undefined;
+  return raw.flatMap((o: unknown) => {
+    if (typeof o !== 'object' || o === null) return [];
+    const { configId, value } = o as Record<string, unknown>;
+    return typeof configId === 'string' && (typeof value === 'string' || typeof value === 'boolean')
+      ? [{ configId, value }]
+      : [];
+  });
+}
+
+/**
+ * #159: the session's MCP selection from its record (records come from storage): its Custom list, else Default.
+ */
+export function recordStartMcpServers(record: SessionRecord): McpSelection {
+  const raw: unknown = record.startMcpServers;
+  return Array.isArray(raw) ? raw.filter((n): n is string => typeof n === 'string') : 'default';
 }

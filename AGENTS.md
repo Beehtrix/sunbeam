@@ -72,7 +72,9 @@ Where reality differs from the spec, follow reality and document it.
   protocol adapters.
 - Prefer built-in VS Code functionality (TreeViews, diff/multi-diff editors, Git extension API,
   QuickPicks, Output channels) over custom UI. Webviews only for the chat view, the New Session form
-  (user decision, #32), the prompt editor (user decision, #97) and the Prompt Library editor (user decision, #131).
+  (user decision, #32), the prompt editor (user decision, #97), the Prompt Library editor (user decision, #131),
+  Manage Harnesses (user decision, #160), the Quota panel (user decision, #183), Manage Presets (user decision, #237)
+  and Manage MCP Servers (user decision, #159).
 - Unknown ACP update variants or enum values are logged and ignored, never thrown.
 - Run `npm run check` before every commit; a phase is done only when `npm run check:full` passes.
 

@@ -65,6 +65,8 @@ export type PromptWebviewMessage =
   /** The mic button (#89, #128): start the OS dictation (the input has the focus). */
   | { type: 'dictate' }
   | { type: 'setFormat'; format: PromptFormatId }
+  /** Unsaved editor text and format mirrored to the host so replacing an un-deserialized tab keeps them (#281). */
+  | { type: 'draft'; text: string; format: PromptFormatId }
   | { type: 'testAck'; seq: number }
   | ({ type: 'rendered' } & RenderedPromptEditor);
 
@@ -76,7 +78,13 @@ export interface RenderedPromptEditor {
   focused: boolean;
   format: PromptFormatId;
   /** Toolbar buttons in order, with whether they are shown. */
-  toolbar: { action: string; title: string; hidden: boolean; pressed: boolean }[];
+  toolbar: {
+    action: string;
+    title: string;
+    hidden: boolean;
+    pressed: boolean;
+    disabled: boolean;
+  }[];
   /** The preview is shown instead of the editor, and its text. */
   preview: boolean;
   previewText: string;

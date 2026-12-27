@@ -11,11 +11,22 @@ import {
 import { searchEmptyItem, searchPickItems } from './sessionSearch';
 import { type WorktreeService } from '../git/WorktreeService';
 import { type HarnessRegistry, showLaunchError } from '../harness/HarnessRegistry';
+import { recordRemoteControl, storedRemoteControl } from '../harness/startOptions';
+import { type McpSelection } from '../mcp/mcpServers';
+import { type HarnessProbes } from '../model/harnessProbe';
 import { type KeyValueStore } from '../model/persistence';
-import { getConfig, getOtherConfig, LEGACY_MODE_OPTION_ID, type ConfigView } from '../model/config';
+import {
+  getConfig,
+  getOtherConfig,
+  LEGACY_MODE_OPTION_ID,
+  recordStartConfig,
+  recordStartMcpServers,
+  type ConfigView,
+} from '../model/config';
 import { type SessionService } from '../model/SessionService';
 import { type SessionStore } from '../model/SessionStore';
-import { type SessionLive, type SessionRecord, temporaryOf } from '../model/types';
+import { turnActive } from '../model/stateDeriver';
+import { delegateOf, type SessionLive, temporaryOf, userDriven } from '../model/types';
 import { errorMessage } from '../util/logger';
 import { ClickRouter } from './ClickRouter';
 import { inheritedOrigin } from '../model/replaceSession';
@@ -24,7 +35,7 @@ import {
   type NewSessionPlan,
   RECENT_HARNESSES_KEY,
 } from './newSession/formModel';
-import { NewSessionForms } from './newSession/NewSessionForms';
+import { NewSessionForms, type NewSessionFormsDeps } from './newSession/NewSessionForms';
 import { pushRecent } from './newSessionPresentation';
 import {
   customGroups,
@@ -47,9 +58,9 @@ import {
 import { WorktreeCleanup, type CleanupResult } from './WorktreeCleanup';
 import { type Prompter } from './Prompter';
 import { type SelectionService } from './SelectionService';
-import { configPickItems, sessionTitle, type PickItem } from './sessionPresentation';
+import { configPickItems, harnessName, sessionTitle, type PickItem } from './sessionPresentation';
+import { CHANGE_SETTING, type InfoElement } from './InfoTreeProvider';
 import {
-  CHANGE_SETTING,
   COPY_SESSION_ID,
   INTERNAL_CLICK,
   SessionsTreeProvider,
@@ -80,16 +91,45 @@ export interface SessionsPanelDeps {
   workspaceState: KeyValueStore;
   /** Recently used harnesses (persisted globally). */
   globalState: KeyValueStore;
+  /** #212: what each harness offers (the New Session form's settings). */
+  harnessProbes: HarnessProbes;
+  /** #159: the MCP servers New Session's MCP section chooses from. */
+  mcpServers?: NewSessionFormsDeps['mcpServers'];
   /** For the New Session form's webview (#32). */
   extensionUri: vscode.Uri;
   /** Integration tests: the New Session form reports what it renders. */
   testMode?: boolean | undefined;
   /** Temporary sessions (#134): Cancel and Delete on their rows. */
   temporary?: { cancel(id: string): Promise<void>; delete(id: string): Promise<void> } | undefined;
+  /** Delegates (#29): Cancel Turn also stops a turn waiting for its delegate to reconnect. */
+  delegates?: { cancel(id: string): Promise<void> } | undefined;
+}
+
+/** #159: a session's MCP selection as New Session shows it (null: Default). */
+function mcpPrefill(selection: McpSelection): string[] | null {
+  return selection === 'default' ? null : [...selection];
+}
+
+/**
+ * #212: a session's settings as config id → value: what it was started with (persisted, so a session restored
+ * disconnected after a reload still has them), overlaid with the live select and boolean values and legacy mode.
+ */
+function currentSettings(session: SessionLive): { configId: string; value: string | boolean }[] {
+  const values = new Map<string, string | boolean>();
+  for (const o of recordStartConfig(session.record) ?? []) values.set(o.configId, o.value);
+  for (const o of session.configOptions)
+    if (
+      (o.type === 'select' && typeof o.currentValue === 'string') ||
+      (o.type === 'boolean' && typeof o.currentValue === 'boolean')
+    )
+      values.set(o.id, o.currentValue);
+  if (session.modes) values.set(LEGACY_MODE_OPTION_ID, session.modes.current);
+  return [...values].map(([configId, value]) => ({ configId, value }));
 }
 
 /** A command argument: a tree element (menus), a session id (internal calls) or nothing (palette, keys). */
-type SessionArg = SessionsElement | string | undefined;
+/** A Sessions row, a Session Info row (Settings and Environment rows, #203), a node id, or nothing. */
+type SessionArg = SessionsElement | InfoElement | string | undefined;
 
 /** The primary-side-bar Sessions Panel (phase 3): tree view, selection, click routing and commands. */
 export class SessionsPanel implements vscode.Disposable {
@@ -111,9 +151,11 @@ export class SessionsPanel implements vscode.Disposable {
       store,
       worktrees: deps.worktrees,
       memory: deps.globalState,
+      probes: deps.harnessProbes,
       prompter: deps.prompter,
       log: deps.log,
       testMode: deps.testMode,
+      mcpServers: deps.mcpServers,
     });
     this.disposables.push(this.newSessionForms);
     this.provider = new SessionsTreeProvider(
@@ -204,8 +246,11 @@ export class SessionsPanel implements vscode.Disposable {
   private async dropSessions(ids: string[], target: SessionsElement | undefined): Promise<void> {
     const { store, sessions } = this.deps;
     // Rows inside a session (Config, Subagents, #103) count as the session.
-    const targetSession =
+    const targetRoot =
       target && target.type !== 'group' ? store.rootOf(target.sessionId) : undefined;
+    // A delegate's row (#29) counts as its caller's.
+    const targetCaller = targetRoot && delegateOf(targetRoot.record)?.callerId;
+    const targetSession = (targetCaller && store.getSession(targetCaller)) || targetRoot;
     const targetGroup =
       target?.type === 'group'
         ? target.key
@@ -216,7 +261,8 @@ export class SessionsPanel implements vscode.Disposable {
     if (targetGroup === TEMPORARY_GROUP) return;
     let moving = ids.filter((id) => {
       const session = store.getSession(id);
-      return session !== undefined && !session.record.temporary;
+      // Delegates (#29) stay under their caller.
+      return session !== undefined && !session.record.temporary && !session.record.delegate;
     });
     if (targetGroup !== undefined) {
       if (this.provider.state.groupBy === 'custom') {
@@ -310,6 +356,7 @@ export class SessionsPanel implements vscode.Disposable {
 
   private sessionId(arg: SessionArg): string | undefined {
     if (typeof arg === 'string') return arg;
+    if (arg && 'nodeId' in arg) return arg.nodeId;
     if (arg) return arg.type === 'group' ? undefined : arg.sessionId;
     const selected = this.treeView.selection[0];
     return (
@@ -319,7 +366,7 @@ export class SessionsPanel implements vscode.Disposable {
   }
 
   /**
-   * A session or subagent (#103): the row's node (rows inside one, such as Config, resolve to it); without an
+   * A session or subagent (#103): the row's node (Session Info rows resolve to their node); without an
    * argument (palette, Enter) the node the Info Panel shows, i.e. the selected row's.
    */
   private nodeId(arg: SessionArg): string | undefined {
@@ -329,11 +376,37 @@ export class SessionsPanel implements vscode.Disposable {
     return undefined;
   }
 
+  /**
+   * The session for Rename and Archive, which only apply to the user's own sessions (#139). Their menus hide them on
+   * temporary rows, but the palette or a keybinding falls back to the selection, which can be one; that is refused
+   * with a message, so the session changes only through `TemporarySessions`. (Close and Delete route to the
+   * temporary row's Cancel and Delete instead.)
+   */
+  private userSession(arg: SessionArg, verb: 'renamed' | 'archived'): SessionLive | undefined {
+    const session = this.session(arg);
+    if (session && temporaryOf(session.record)) {
+      void vscode.window.showInformationMessage(
+        `Temporary sessions can't be ${verb}. Use Delete on its row in the Temporary group to remove it.`,
+      );
+      return undefined;
+    }
+    return session;
+  }
+
   private session(arg: SessionArg): SessionLive | undefined {
     const id = this.sessionId(arg);
     const session = id ? this.deps.store.getSession(id) : undefined;
     if (!session) void vscode.window.showInformationMessage('Select a session first.');
     return session;
+  }
+
+  /**
+   * The folder a working-directory action targets: a Session Info directory row's own path (the working
+   * directory or an additional directory, #203; a subagent's is inherited), else the session's working directory.
+   */
+  private directory(arg: SessionArg): string | undefined {
+    if (typeof arg === 'object' && arg.type === 'directory') return arg.path;
+    return this.session(arg)?.record.cwd;
   }
 
   /** Runs a session action, reporting failures as a toast and in the log. */
@@ -386,14 +459,6 @@ export class SessionsPanel implements vscode.Disposable {
     register(CHANGE_SETTING, (sessionId: string, optionId: string) =>
       this.changeSetting(sessionId, optionId),
     );
-    register('sunbeam.refreshQuota', async (arg: SessionArg) => {
-      const session = this.session(arg);
-      if (!session) return;
-      if (!(await sessions.refreshQuota(session.id)))
-        void vscode.window.showWarningMessage(
-          'The agent did not report account limits. See the Sunbeam log for details.',
-        );
-    });
     register(COPY_SESSION_ID, async (arg: SessionArg) => {
       const id = this.nodeId(arg);
       if (!id) return;
@@ -401,7 +466,7 @@ export class SessionsPanel implements vscode.Disposable {
       vscode.window.setStatusBarMessage('Copied', 2000);
     });
     register('sunbeam.renameSession', async (arg: SessionArg) => {
-      const session = this.session(arg);
+      const session = this.userSession(arg, 'renamed');
       if (!session) return;
       const value = await this.deps.prompter().input({
         title: 'Rename session',
@@ -411,7 +476,7 @@ export class SessionsPanel implements vscode.Disposable {
       if (value !== undefined) sessions.rename(session.id, value);
     });
     register('sunbeam.archiveSession', async (arg: SessionArg) => {
-      const session = this.session(arg);
+      const session = this.userSession(arg, 'archived');
       if (session) await this.archive(session);
     });
     register('sunbeam.newSessionFromSession', async (arg: SessionArg) => {
@@ -489,11 +554,22 @@ export class SessionsPanel implements vscode.Disposable {
     );
     register('sunbeam.cancelTurn', async (arg: SessionArg) => {
       const session = this.session(arg);
-      if (session) await this.run('Cancel', () => sessions.cancel(session.id));
+      if (!session) return;
+      const { delegates } = this.deps;
+      if (delegates && delegateOf(session.record))
+        await this.run('Cancel', () => delegates.cancel(session.id));
+      else await this.run('Cancel', () => sessions.cancel(session.id));
     });
     register('sunbeam.closeSession', async (arg: SessionArg) => {
       const session = this.session(arg);
       if (!session) return;
+      const temp = temporaryOf(session.record);
+      if (temp) {
+        // #139: a keybinding on a temporary row: closing a running one is its Cancel; an ended one is closed.
+        if (temp.state === 'running')
+          await vscode.commands.executeCommand('sunbeam.temporary.cancel', session.id);
+        return;
+      }
       const active = session.state === 'running' || session.state === 'requires_action';
       if (
         active &&
@@ -512,6 +588,11 @@ export class SessionsPanel implements vscode.Disposable {
     register('sunbeam.deleteSession', async (arg: SessionArg) => {
       const session = this.session(arg);
       if (!session) return;
+      // #139: a keybinding on a temporary row: its own Delete (Sunbeam forgets it; the agent was asked at the end).
+      if (temporaryOf(session.record)) {
+        await vscode.commands.executeCommand('sunbeam.temporary.delete', session.id);
+        return;
+      }
       const confirmed = await this.deps
         .prompter()
         .confirm(
@@ -520,9 +601,11 @@ export class SessionsPanel implements vscode.Disposable {
           'Delete Session',
         );
       if (!confirmed) return;
-      // Deleting forgets the record, and with it which worktree we created: offer removal first.
-      await this.run('Worktree cleanup', () => this.cleanup.offerForSession(session.id));
-      await this.run('Delete session', () => sessions.delete(session.id));
+      // Deleting forgets the record, and with it which worktree we created: the removal is offered first, and done
+      // after the agent deleted the session (that needs the connection, which removing the worktree would close).
+      await this.run('Delete session', () =>
+        this.cleanup.deleteSession(session.id, () => sessions.delete(session.id)),
+      );
     });
     // Temporary sessions (#134).
     register('sunbeam.temporary.revealOrigin', async (arg: SessionArg) => {
@@ -555,28 +638,21 @@ export class SessionsPanel implements vscode.Disposable {
       if (confirmed) await this.run('Delete', () => temporary.delete(session.id));
     });
     register('sunbeam.revealWorkingDirectory', async (arg: SessionArg) => {
-      const session = this.session(arg);
-      if (session) {
-        await vscode.commands.executeCommand(
-          'revealInExplorer',
-          vscode.Uri.file(session.record.cwd),
-        );
-      }
+      const dir = this.directory(arg);
+      if (dir) await vscode.commands.executeCommand('revealInExplorer', vscode.Uri.file(dir));
     });
     register('sunbeam.openWorkingDirectoryInNewWindow', async (arg: SessionArg) => {
-      const session = this.session(arg);
-      if (session) {
-        await vscode.commands.executeCommand(
-          'vscode.openFolder',
-          vscode.Uri.file(session.record.cwd),
-          { forceNewWindow: true },
-        );
+      const dir = this.directory(arg);
+      if (dir) {
+        await vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(dir), {
+          forceNewWindow: true,
+        });
       }
     });
     register('sunbeam.copyWorkingDirectory', async (arg: SessionArg) => {
-      const session = this.session(arg);
-      if (!session) return;
-      await vscode.env.clipboard.writeText(session.record.cwd);
+      const dir = this.directory(arg);
+      if (!dir) return;
+      await vscode.env.clipboard.writeText(dir);
       vscode.window.setStatusBarMessage('Copied', 2000);
     });
     register('sunbeam.openSessionProtocolLog', async (arg: SessionArg) => {
@@ -616,6 +692,12 @@ export class SessionsPanel implements vscode.Disposable {
     const session = this.deps.store.getSession(sessionId);
     const view = session ? this.configView(session, optionId) : undefined;
     if (!session || !view) return;
+    if (!userDriven(session.record)) {
+      void vscode.window.showInformationMessage(
+        'This session keeps the settings it was started with: only the session that started it drives it.',
+      );
+      return;
+    }
     if (!session.connected) {
       void vscode.window.showInformationMessage('The session is not connected.');
       return;
@@ -650,6 +732,36 @@ export class SessionsPanel implements vscode.Disposable {
   }
 
   /**
+   * #240: the New Session form filled in with a harness and preset (Start Session in Manage Presets). An open form
+   * (or one being built) is replaced only after the user agrees: it may hold a title, a prompt or a worktree.
+   */
+  async newSessionWithPreset(harnessId: string, presetId: string | undefined): Promise<void> {
+    await this.newSessionWithPrefill(
+      { harnessId, ...(presetId !== undefined ? { presetId } : {}) },
+      'this preset',
+    );
+  }
+
+  /**
+   * The New Session form filled in with `prefill` (#240 a preset, #154 a GitHub issue or pull request). An open
+   * form (or one being built) is replaced only after the user agrees; `what` names the new content in that question.
+   */
+  async newSessionWithPrefill(prefill: FormPrefill, what: string): Promise<void> {
+    if (
+      this.newSessionForms.isOpen &&
+      !(await this.deps
+        .prompter()
+        .confirm(
+          'Replace the open New Session form?',
+          `It is filled in with ${what} instead; what you entered there is lost.`,
+          'Replace',
+        ))
+    )
+      return;
+    await this.newSessionForms.open((plan) => this.submitPlan(plan), prefill);
+  }
+
+  /**
    * `sunbeam.newSessionFromSession` (#33): the form, prefilled from a session that is not connected;
    * the new session replaces it.
    */
@@ -663,7 +775,15 @@ export class SessionsPanel implements vscode.Disposable {
     await this.newSessionForms.open((plan) => this.submitPlan(plan), {
       harnessId: session.record.harnessId,
       presetId: session.record.startPresetId,
+      remoteControl: recordRemoteControl(
+        session.record,
+        this.deps.registry.get(session.record.harnessId)?.startPresets,
+      ),
       folder: session.record.cwd,
+      // #212: the form starts with the settings the session had.
+      settings: currentSettings(session),
+      // #159: and its MCP servers (null: Default).
+      mcpServers: mcpPrefill(recordStartMcpServers(session.record)),
       replaces: { sessionId: session.id, title: sessionTitle(session) },
     });
   }
@@ -705,7 +825,7 @@ export class SessionsPanel implements vscode.Disposable {
         );
         cwd = created.path;
         origin = {
-          baseRef: wt.source,
+          baseRef: wt.baseRef ?? wt.source,
           startCommit: created.startCommit,
           createdWorktree: created.path,
           createdBranch: created.branch,
@@ -724,25 +844,34 @@ export class SessionsPanel implements vscode.Disposable {
         () =>
           sessions.startSession(plan.harnessId, cwd, [], origin, {
             presetId: plan.presetId,
+            remoteControl: plan.remoteControl,
             title: plan.title,
+            configOptions: plan.configOptions,
+            mcpServers: plan.mcpServers,
           }),
       );
       sessionId = session.id;
     } catch (err) {
       log.error(`Starting ${plan.harnessName} failed: ${errorMessage(err)}`);
-      if (origin.createdWorktree) await this.offerWorktreeRollback(origin);
+      // Only a worktree this attempt created (#154 review): an inherited one belongs to the replaced session.
+      if (plan.worktree && origin.createdWorktree) await this.offerWorktreeRollback(origin);
       // Launch problems offer "Configure command…" (opens the harness setting).
       await showLaunchError(err);
       return undefined;
     }
     const recent = this.deps.globalState.get(RECENT_HARNESSES_KEY);
-    void this.deps.globalState.update(
-      RECENT_HARNESSES_KEY,
-      pushRecent(
-        Array.isArray(recent) ? recent.filter((r): r is string => typeof r === 'string') : [],
-        plan.harnessId,
-      ),
-    );
+    // Not awaited: the session starts either way. A write that cannot be stored (#184) is only logged.
+    void this.deps.globalState
+      .update(
+        RECENT_HARNESSES_KEY,
+        pushRecent(
+          Array.isArray(recent) ? recent.filter((r): r is string => typeof r === 'string') : [],
+          plan.harnessId,
+        ),
+      )
+      .then(undefined, (err: unknown) => {
+        log.warn(`Remembering the recent harness failed: ${errorMessage(err)}`);
+      });
     if (replaced) {
       await this.run('Replacing the session', () =>
         sessions.replaceSession(replaced.id, sessionId, !!inherited?.createdWorktree),
@@ -758,6 +887,124 @@ export class SessionsPanel implements vscode.Disposable {
     return sessionId;
   }
 
+  /**
+   * #178: `/clear` (or `/reset`, `/new`) in a session whose agent can't start a new conversation in it. A session
+   * with the same harness, folder, preset, settings and title takes its place, as "New session from this one"
+   * (#33) does; `firstPrompt` (the text after the command) is its first prompt. `intercepted`: the service already
+   * holds the old session busy (`whileReplacing`). `refused`: the agent already refused the command, so ask first.
+   */
+  async startInPlaceOf(
+    oldId: string,
+    firstPrompt: string,
+    how: 'intercepted' | 'refused',
+  ): Promise<void> {
+    const old = this.deps.store.getSession(oldId);
+    if (!old) return;
+    if (how === 'intercepted') {
+      await this.replaceInPlace(oldId, firstPrompt);
+      return;
+    }
+    const choice = await vscode.window.showInformationMessage(
+      `${harnessName(old, this.deps.registry.get(old.record.harnessId)?.displayName)} can't clear the context of this session. Start a new session in its place?`,
+      'Start New Session',
+    );
+    if (choice !== 'Start New Session') return;
+    await this.deps.sessions.whileReplacing(oldId, async () => {
+      await this.replaceInPlace(oldId, firstPrompt);
+    });
+  }
+
+  /**
+   * #180: the composer's Reset button, for any agent: a new session takes this one's place at once. A running turn
+   * is stopped once the new session is up (until then it goes on; a failed launch changes nothing). Returns the new
+   * session's id, undefined when it did not start (or a replacement was already starting).
+   */
+  async resetSession(oldId: string): Promise<string | undefined> {
+    const old = this.deps.store.getSession(oldId);
+    if (!old?.connected || !userDriven(old.record)) return undefined;
+    let newId: string | undefined;
+    await this.deps.sessions.whileReplacing(oldId, async () => {
+      newId = await this.replaceInPlace(oldId, '', { reset: true });
+    });
+    return newId;
+  }
+
+  /**
+   * #178: the replacement itself. Once the new session is up, it takes the old one's input (`handOff`): the queued
+   * prompts, and whatever is submitted to the old session while it closes; they follow the new one's startup.
+   * `reset` (#180): a running turn is cancelled before the old session closes, and no startup commands or first
+   * prompt are sent. Returns the new session's id.
+   */
+  private async replaceInPlace(
+    oldId: string,
+    firstPrompt: string,
+    options: { reset?: boolean } = {},
+  ): Promise<string | undefined> {
+    const { sessions, store, log } = this.deps;
+    const old = store.getSession(oldId);
+    if (!old?.connected || old.record.archived) return undefined;
+    const { record } = old;
+    const inherited = inheritedOrigin(record, record.cwd, false);
+    let newId: string;
+    try {
+      const session = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: 'Starting a new session…' },
+        () =>
+          sessions.startSession(
+            record.harnessId,
+            record.cwd,
+            record.additionalDirectories,
+            inherited,
+            {
+              presetId: record.startPresetId,
+              remoteControl: storedRemoteControl(record),
+              title: sessionTitle(old),
+              // #159: the same MCP servers (a Custom list, or the default set as it is now).
+              mcpServers: recordStartMcpServers(record),
+            },
+          ),
+      );
+      newId = session.id;
+    } catch (err) {
+      log.error(`Starting a new session in place of ${oldId} failed: ${errorMessage(err)}`);
+      await showLaunchError(err);
+      return undefined;
+    }
+    await this.run('Copying the session settings', () => sessions.copySettings(old, newId));
+    // Before the old session closes (cancelling or closing hands its queue back to its composer); from here on,
+    // prompts sent to the old session go to the new one, held until its startup is over.
+    sessions.handOff(oldId, newId);
+    try {
+      const current = store.getSession(oldId);
+      if (options.reset && current && turnActive(current))
+        await this.run('Stopping the turn', () => sessions.cancel(oldId));
+      await this.run('Replacing the session', () =>
+        sessions.replaceSession(oldId, newId, !!inherited?.createdWorktree, true),
+      );
+      await this.select(newId);
+      // The old session's chat tab already shows the new session (`onDidReplaceSession`).
+      if (!this.deps.chat.isOpen(newId)) this.deps.chat.open(newId);
+    } catch (err) {
+      sessions.releaseHandOff(newId);
+      throw err;
+    }
+    // A reset sends nothing on its own (#180); `/clear` runs the startup, then its trailing text.
+    if (options.reset) {
+      sessions.releaseHandOff(newId);
+      return newId;
+    }
+    void sessions
+      .runStartup(newId, { initialPrompt: firstPrompt || undefined })
+      .catch((err: unknown) => {
+        log.error(`Initial prompt failed: ${errorMessage(err)}`);
+        void vscode.window.showErrorMessage(`The initial prompt failed: ${errorMessage(err)}`);
+      })
+      .finally(() => {
+        sessions.releaseHandOff(newId);
+      });
+    return newId;
+  }
+
   /** The session did not start: offer to remove the worktree that was just created for it. */
   private async offerWorktreeRollback(
     origin: Parameters<SessionService['startSession']>[3],
@@ -771,29 +1018,16 @@ export class SessionsPanel implements vscode.Disposable {
         'Remove Worktree',
       );
     if (!remove) return;
-    const at = new Date().toISOString();
-    const record: SessionRecord = {
-      id: 'not-started',
-      harnessId: '',
-      cwd: origin.createdWorktree,
-      additionalDirectories: [],
-      archived: false,
-      createdAt: at,
-      lastSeenAt: at,
-      ...origin,
-    };
-    await this.run('Removing the worktree', async () => {
-      await this.deps.worktrees.remove(record, { force: false });
-      // We created the branch moments ago from the source tip, so it is merged into its base.
-      await this.deps.worktrees.deleteBranchIfMerged(record);
-    });
+    await this.run('Removing the worktree', () => this.deps.worktrees.rollBackNew(origin));
   }
 
   /** Archive: confirm when running, close the connection, hide; then offer to remove a clean worktree. */
   private async archive(session: SessionLive): Promise<void> {
     const active = this.deps.store.aggregateState(session.id);
+    // #236: a delegate's turn runs while it still reconnects, before the session reports any state.
+    const delegateWorking = delegateOf(session.record)?.turn?.state === 'running';
     if (
-      (active === 'running' || active === 'requires_action') &&
+      (active === 'running' || active === 'requires_action' || delegateWorking) &&
       !(await this.deps
         .prompter()
         .confirm(
@@ -812,7 +1046,7 @@ export class SessionsPanel implements vscode.Disposable {
     const { store, sessions } = this.deps;
     const idle = store
       .topLevel()
-      .filter((s) => !s.record.archived && !s.record.temporary)
+      .filter((s) => !s.record.archived && !s.record.temporary && !s.record.delegate)
       .filter((s) => {
         const state = store.aggregateState(s.id);
         return state !== 'running' && state !== 'requires_action';
@@ -834,8 +1068,10 @@ export class SessionsPanel implements vscode.Disposable {
 
   private async closeAll(): Promise<void> {
     const { store, sessions } = this.deps;
-    // Temporary sessions (#134) close by themselves after their turn.
-    const open = store.topLevel().filter((s) => s.connected && !s.record.temporary);
+    // Temporary sessions (#134) close by themselves after their turn; delegates (#29) with their caller.
+    const open = store
+      .topLevel()
+      .filter((s) => s.connected && !s.record.temporary && !s.record.delegate);
     if (!open.length) {
       void vscode.window.showInformationMessage('No connected sessions.');
       return;

@@ -3,11 +3,15 @@ import { type ChatContext, chatImageKeys, chatItems } from '../../src/chat/chatP
 import { imageAttachmentProblem, imagesNotRestoredNotice } from '../../src/chat/imageAttachments';
 import { ImageRegistry, imageSync } from '../../src/chat/imageRegistry';
 import {
+  audioDataUri,
+  clipboardHasText,
   extensionForMime,
   formatBytes,
   IMAGE_TYPES_NOTICE,
   imageDataUri,
   imageMimeForName,
+  isAudioMime,
+  isImagePasteKey,
   base64Length,
   fitsImageLimit,
   MAX_IMAGE_BASE64,
@@ -82,8 +86,24 @@ suite('Image attachments (#59)', () => {
     const block = { type: 'image', data: PNG, mimeType: 'image/png' };
     assert.deepEqual(blocksText([{ type: 'text', text: 'Here:' }, block]), {
       text: 'Here:',
-      attachments: [block],
+      attachments: [{ ...block, sunbeamOffset: 5 }],
     });
+  });
+
+  test('media resources: names decoded and the outer MIME type used, as file cards read them (review)', () => {
+    const blob = 'YWJj';
+    assert.deepEqual(
+      withoutImageData([{ type: 'resource', resource: { uri: 'mem://a/song%2Emp3', blob } }]),
+      [{ type: 'resource', resource: { uri: 'mem://a/song%2Emp3', bytes: 3 } }],
+    );
+    assert.deepEqual(
+      withoutImageData([
+        { type: 'resource', mimeType: ' audio/ogg ', resource: { uri: 'mem://x', blob } },
+      ]),
+      [{ type: 'resource', mimeType: ' audio/ogg ', resource: { uri: 'mem://x', bytes: 3 } }],
+    );
+    const other = [{ type: 'resource', resource: { uri: 'mem://data.bin', blob } }];
+    assert.equal(withoutImageData(other), other, 'other blobs are kept');
   });
 
   test('the transcript cache keeps image placeholders, not image data', () => {
@@ -199,6 +219,95 @@ suite('Image attachments in the chat (#59)', () => {
     assert.equal(images.get('nope'), undefined);
   });
 
+  test('audio (#188): data URIs for inline types only, registry keys, cache drops the data', () => {
+    assert.equal(audioDataUri('Audio/MPEG', png), `data:audio/mpeg;base64,${png}`);
+    assert.equal(audioDataUri('audio/x-foo', png), undefined, 'unknown types are not played');
+    assert.equal(audioDataUri('audio/mpeg;x=<b>', png), undefined, 'no parameters in the URI');
+    assert.equal(audioDataUri('audio/wav', 'abc'), undefined, 'malformed base64');
+    assert.equal(audioDataUri('image/png', png), undefined);
+    assert.equal(imageDataUri('audio/mpeg', png), undefined, 'audio is never an image');
+    assert.ok(isAudioMime('audio/x-m4a') && !isAudioMime('audio/midi'));
+
+    const images = new ImageRegistry();
+    const key = images.key({ type: 'audio', data: png, mimeType: 'audio/ogg' });
+    assert.match(key ?? '', /^aud-ogg-[\w-]{22}$/);
+    assert.deepEqual(images.get(key!), { mimeType: 'audio/ogg', data: png });
+    assert.equal(images.key({ type: 'audio', data: png, mimeType: 'audio/x-foo' }), undefined);
+
+    assert.deepEqual(
+      withoutImageData([
+        { type: 'audio', data: 'YWJj', mimeType: 'audio/wav' },
+        { type: 'content', content: { type: 'audio', data: 'YQ==', mimeType: 'audio/mpeg' } },
+      ]),
+      [
+        { type: 'audio', mimeType: 'audio/wav', bytes: 3 },
+        { type: 'content', content: { type: 'audio', mimeType: 'audio/mpeg', bytes: 1 } },
+      ],
+    );
+    // Embedded media resources drop their blob too (#188 review), by type or by name; other blobs are kept.
+    const res = (resource: Record<string, unknown>) => ({ type: 'resource', resource });
+    assert.deepEqual(
+      withoutImageData([
+        res({ uri: 'mem://a/clip', mimeType: 'audio/ogg', blob: 'YWJj' }),
+        res({ uri: 'mem://a/run.mp4?x=1', blob: 'YQ==' }),
+        res({ uri: 'mem://a/data.bin', mimeType: 'application/octet-stream', blob: 'YQ==' }),
+        { type: 'content', content: res({ uri: 'mem://a/s.png', blob: 'YQ==' }) },
+      ]),
+      [
+        res({ uri: 'mem://a/clip', mimeType: 'audio/ogg', bytes: 3 }),
+        res({ uri: 'mem://a/run.mp4?x=1', bytes: 1 }),
+        res({ uri: 'mem://a/data.bin', mimeType: 'application/octet-stream', blob: 'YQ==' }),
+        { type: 'content', content: res({ uri: 'mem://a/s.png', bytes: 1 }) },
+      ],
+    );
+    // #278 review: as the file cards see them: an encoded name, the block's type, a padded type.
+    const outer = (resource: Record<string, unknown>, mimeType: string) => ({
+      type: 'resource',
+      mimeType,
+      resource,
+    });
+    assert.deepEqual(
+      withoutImageData([
+        res({ uri: 'mem://a/visit%2Emp3', blob: 'YQ==' }),
+        outer({ uri: 'mem://a/clip', blob: 'YQ==' }, 'audio/wav'),
+        outer({ uri: 'mem://a/clip2', mimeType: '', blob: 'YQ==' }, 'video/mp4'),
+        res({ uri: 'mem://a/x', mimeType: ' Audio/OGG ', blob: 'YQ==' }),
+        res({ uri: 'mem://a/bad%E0name', blob: 'YQ==' }),
+      ]),
+      [
+        res({ uri: 'mem://a/visit%2Emp3', bytes: 1 }),
+        outer({ uri: 'mem://a/clip', bytes: 1 }, 'audio/wav'),
+        outer({ uri: 'mem://a/clip2', mimeType: '', bytes: 1 }, 'video/mp4'),
+        res({ uri: 'mem://a/x', mimeType: ' Audio/OGG ', bytes: 1 }),
+        res({ uri: 'mem://a/bad%E0name', blob: 'YQ==' }),
+      ],
+    );
+  });
+
+  test('a replayed user message holding only audio shows an [audio] chip (#188 review)', () => {
+    const store = new SessionStore({ logger: new MemoryLogger(), debounceMs: 1 });
+    store.addSession(
+      {
+        id: 's',
+        harnessId: 'mock',
+        cwd: '/repo',
+        additionalDirectories: [],
+        archived: false,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        lastSeenAt: '2026-01-01T00:00:00.000Z',
+      },
+      { connected: true },
+    );
+    const { text, attachments } = blocksText([
+      { type: 'audio', mimeType: 'audio/wav', data: 'YWJj' },
+    ]);
+    store.apply('s', [{ type: 'MessageUpsert', role: 'user', messageId: 'u1', text, attachments }]);
+    const ctx: ChatContext = { store, harnessDisplayName: () => 'Mock' };
+    const user = chatItems(ctx, store.get('s')!).find((i) => i.kind === 'user');
+    assert.ok(user?.kind === 'user');
+    assert.deepEqual(user.attachments, ['[audio]']);
+  });
+
   test('chat items: images by key on messages and tool calls, placeholders without data', () => {
     const store = new SessionStore({ logger: new MemoryLogger(), debounceMs: 1 });
     store.addSession(
@@ -255,7 +364,28 @@ suite('Image attachments in the chat (#59)', () => {
     assert.equal(agent.images?.length, 1);
     const tool = items.find((i) => i.kind === 'tool');
     assert.ok(tool?.kind === 'tool');
-    assert.deepEqual(tool.blocks[1], { type: 'image', mimeType: 'image/webp', bytes: 2048 });
+    // Tool call images are file cards (#187); one without data is a card with nothing to open.
+    const block = tool.blocks[1];
+    assert.ok(block?.type === 'file');
+    assert.match(
+      block.card.ref,
+      /^embedded:[0-9a-f]{16}:image\.webp$/,
+      'kind, content hash, name (#210)',
+    );
+    assert.deepEqual(block, {
+      type: 'file',
+      card: {
+        index: 1,
+        ref: block.card.ref,
+        name: 'image.webp',
+        source: 'embedded',
+        icon: 'file-media',
+        mimeType: 'image/webp',
+        bytes: 2048,
+        unavailable: true,
+        image: { mimeType: 'image/webp', bytes: 2048 },
+      },
+    });
     assert.equal(
       chatImageKeys(items).length,
       3,
@@ -275,7 +405,11 @@ suite('Image attachments in the chat (#59)', () => {
     ]);
     const after = chatItems(ctx, store.get('s')!).find((i) => i.kind === 'tool');
     assert.ok(after?.kind === 'tool');
-    assert.equal(after.blocks[0]?.type === 'image' && after.blocks[0].key, key, 'same key');
+    assert.equal(
+      after.blocks[0]?.type === 'file' && after.blocks[0].card.image?.key,
+      key,
+      'same key',
+    );
     assert.notEqual(JSON.stringify(after), before, 'the placeholder block went away');
   });
 
@@ -302,5 +436,51 @@ suite('Image attachments in the chat (#59)', () => {
       uris: ['file:///a'],
     });
     assert.equal(parseWebviewMessage({ type: 'openImage', mimeType: 'image/png' }), undefined);
+  });
+});
+
+suite('Pasting text and images (#145)', () => {
+  test('a clipboard with text pastes the text only', () => {
+    const clipboard = (data: Record<string, string>) => ({ getData: (t: string) => data[t] ?? '' });
+    assert.equal(clipboardHasText(clipboard({})), false, 'a screenshot: attach it');
+    assert.equal(clipboardHasText(clipboard({ 'text/plain': 'cat.png' })), true, 'Finder');
+    assert.equal(
+      clipboardHasText(clipboard({ 'text/plain': 'a\tb', 'text/html': '<table>' })),
+      true,
+      'a table from Excel',
+    );
+    assert.equal(
+      clipboardHasText(clipboard({ 'text/html': '<img src="x.png">' })),
+      false,
+      "a browser's Copy Image: the textarea would insert nothing (review)",
+    );
+    assert.equal(clipboardHasText(clipboard({ 'text/plain': ' \n' })), false, 'blank text');
+  });
+
+  test('Shift+Cmd+V on macOS and Shift+Ctrl+V elsewhere paste images', () => {
+    const key = (k: Partial<KeyboardEvent>) => ({
+      key: 'V',
+      shiftKey: true,
+      altKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      ...k,
+    });
+    assert.equal(isImagePasteKey(key({ metaKey: true }), true), true);
+    assert.equal(isImagePasteKey(key({ ctrlKey: true }), false), true);
+    assert.equal(isImagePasteKey(key({ key: 'v', ctrlKey: true }), false), true);
+    assert.equal(isImagePasteKey(key({ ctrlKey: true }), true), false, 'Ctrl on macOS');
+    assert.equal(isImagePasteKey(key({ metaKey: true }), false), false, 'Meta elsewhere');
+    assert.equal(
+      isImagePasteKey(key({ metaKey: true, shiftKey: false }), true),
+      false,
+      'plain paste',
+    );
+    assert.equal(
+      isImagePasteKey(key({ metaKey: true, altKey: true }), true),
+      false,
+      'paste and match style',
+    );
+    assert.equal(isImagePasteKey(key({ key: 'c', metaKey: true }), true), false);
   });
 });

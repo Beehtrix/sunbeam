@@ -40,6 +40,7 @@ const UI_TOOLS = [
   'propose_prompt',
   'rename_session',
   'reveal_session',
+  'send_file',
   'set_session_group',
   'start_session',
 ];
@@ -169,6 +170,13 @@ class FakePort implements UiControlPort {
     this.calls.push(`open ${file}${line ? `:${line}` : ''}`);
     return Promise.resolve();
   }
+  /** Files `send_file` showed (#187), by session. */
+  sent: { sessionId: string; files: readonly string[]; caption: string | undefined }[] = [];
+  sendFiles(sessionId: string, files: readonly string[], caption: string | undefined): boolean {
+    if (!this.sessionList.some((s) => s.id === sessionId)) return false;
+    this.sent.push({ sessionId, files, caption });
+    return true;
+  }
   diffOutcome: 'merge-base' | 'agent-text' | 'file' | 'nothing' = 'merge-base';
   openFileDiff(sessionId: string, file: string) {
     this.calls.push(`diff ${sessionId} ${file}`);
@@ -231,8 +239,30 @@ suite('built-in MCP (#158): UI control tools', function () {
   });
 
   teardown(async () => {
+    // The listener goes even when closing the client fails, or it keeps mocha from exiting (#196).
+    try {
+      await client.close();
+    } finally {
+      await loopback.dispose();
+    }
+  });
+
+  test('closing the test client ends a tool call that never answers (#196)', async () => {
+    let started: () => void = () => undefined;
+    const called = new Promise<void>((r) => {
+      started = r;
+    });
+    port.prompts = () => {
+      started();
+      return new Promise(() => undefined);
+    };
+    const call = client.call('list_prompts').then(
+      () => 'answered',
+      (err: unknown) => String(err),
+    );
+    await called;
     await client.close();
-    await loopback.dispose();
+    assert.match(await call, /unreachable/, 'the call fails at once instead of waiting');
   });
 
   test('only the groups that are on are listed', async () => {
@@ -512,6 +542,45 @@ suite('built-in MCP (#158): UI control tools', function () {
     assert.equal(port.forms.length, 2);
   });
 
+  test('send_file (#187): existing files, also outside the folders, with a caption; nothing on errors', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sunbeam-send-'));
+    try {
+      const shot = path.join(dir, 'shot.png');
+      await fs.writeFile(shot, 'png');
+      const r = await client.call('send_file', { paths: [shot], caption: ' Here it is ' });
+      assert.equal(r.isError, undefined, text(r));
+      assert.deepEqual(port.sent, [{ sessionId: 's1', files: [shot], caption: 'Here it is' }]);
+      for (const paths of [[shot, path.join(dir, 'gone.png')], [dir]]) {
+        const bad = await client.call('send_file', { paths });
+        assert.equal(bad.isError, true);
+        assert.match(text(bad), /Not an existing file/);
+      }
+      assert.equal(port.sent.length, 1, 'a call with a bad path sends nothing');
+      caller = undefined;
+      assert.match(text(await client.call('send_file', { paths: [shot] })), /still starting/);
+      caller = 's1';
+      // Relative paths resolve against the session folder only (review).
+      const rel = await client.call('send_file', { paths: ['shot.png'] });
+      assert.equal(rel.isError, true, 'no such file in /w');
+      const noRoots = await connect(loopback, () =>
+        createSunbeamMcpServer({
+          roots: [],
+          ui: { port, caller: () => 's1', roots: [], proposals },
+          version: '0',
+        }),
+      );
+      try {
+        const r = await noRoots.call('send_file', { paths: ['shot.png'] });
+        assert.equal(r.isError, true);
+        assert.match(text(r), /no folder to resolve it against/);
+      } finally {
+        await noRoots.close();
+      }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("navigation: only the caller's folders, with its merge-base and branch", async () => {
     await client.call('open_file', { path: 'src/a.ts', line: 3 });
     await client.call('open_file', { path: '/extra/b.ts' });
@@ -632,7 +701,7 @@ suite('built-in MCP (#158): tool groups on the host', function () {
 
   test('each group is read at every request; all off declares no server', async () => {
     const loopback = new LoopbackMcpServer(new MemoryLogger());
-    const groups = { ideContext: false, uiControl: true, configuration: false };
+    const groups = { ideContext: false, uiControl: true, configuration: false, delegation: false };
     let registered: Parameters<LoopbackMcpServer['register']>[0] | undefined;
     const register = loopback.register.bind(loopback);
     loopback.register = async (factory) => {
@@ -657,7 +726,7 @@ suite('built-in MCP (#158): tool groups on the host', function () {
     const spec = await host.attach(
       connection,
       { cwd: '/w', additionalDirectories: [] },
-      () => 's1',
+      { caller: () => 's1', delegate: false },
     );
     assert.equal(spec?.transport, 'http');
     assert.ok(registered);

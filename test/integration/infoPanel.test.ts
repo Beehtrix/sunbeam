@@ -1,10 +1,18 @@
 import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import * as vscode from 'vscode';
 import { type SunbeamApi } from '../../src/extension';
-import { type InfoElement } from '../../src/views/InfoTreeProvider';
+import { type ChangedFile, type GitService } from '../../src/git/GitService';
+import { SessionStore } from '../../src/model/SessionStore';
+import { type SessionRecord } from '../../src/model/types';
+import { infoFileUri, InfoFileDecorations } from '../../src/views/FileDecorations';
+import { type InfoElement, InfoTreeProvider } from '../../src/views/InfoTreeProvider';
+import { SelectionService } from '../../src/views/SelectionService';
 import { INTERNAL_CLICK, type SessionsElement } from '../../src/views/SessionsTreeProvider';
-import { MemorySink, ScriptedBroker, waitFor } from '../support/fakes';
+import { MemoryLogger, MemorySink, ScriptedBroker, waitFor } from '../support/fakes';
+import { infoRows, infoSection, settingsRows } from '../support/infoTree';
 import { codiconOf } from '../support/treeIcons';
 import { ensureRepo, ensureWorktree } from '../support/gitRepo';
 import { mockLaunch } from '../support/mockAgent';
@@ -47,7 +55,7 @@ suite('Session Info panel (integration)', () => {
     }
     return out;
   }
-  /** Renders the Sessions tree below a row (#103): Config, Subagents and subagent rows. */
+  /** Renders the Sessions tree below a row (#103): subagent and delegate rows, directly under it (#215). */
   function sessionRows(element: SessionsElement): Row[] {
     const tree = api.sessionsPanel.provider;
     api.store.flush();
@@ -125,9 +133,34 @@ suite('Session Info panel (integration)', () => {
     await vscode.commands.executeCommand('workbench.view.extension.sunbeamInfo');
     assert.equal(api.selection.focusedId, sessionId);
     const tree = await rows();
-    // The workspace is a git repository on `main`, so the Branch section is there from the start. Subagents are in
-    // the Sessions panel (#103).
-    assert.deepEqual(labels(tree), ['Branch', 'Plan', 'Modified Files']);
+    // Environment first (#203); the workspace is a git repository on `main`, so it has the branch row from the
+    // start. Subagents are in the Sessions panel (#103). MCP Servers: top-level sessions only (#159).
+    assert.deepEqual(labels(tree), [
+      'Environment',
+      'Settings',
+      'MCP Servers',
+      'Plan',
+      'Modified Files',
+    ]);
+    assert.deepEqual(
+      section(tree, 'Environment')?.children.map((r) => [
+        r.label,
+        r.description,
+        r.icon,
+        r.contextValue,
+      ]),
+      [
+        ['main', 'base: main', 'git-branch', 'sunbeam.info.branch'],
+        [workspace, '', 'folder', 'sunbeam.info.directory.cwd'],
+        ['Last turn', '2 files changed · 1 step done · —', 'checklist', 'sunbeam.info.lastTurn'],
+      ],
+      'the branch, then the working directory, then the last turn (#114)',
+    );
+    assert.equal(
+      section(tree, 'Environment')?.contextValue,
+      'sunbeam.info.section.environment branch',
+      'the branch review actions apply',
+    );
   });
 
   test('the latest plan of each kind shows; it updates live; removing it leaves "No plan" (#43, #49)', async () => {
@@ -208,18 +241,14 @@ suite('Session Info panel (integration)', () => {
     );
   });
 
-  test('Sessions panel (#103): Config and Subagents nodes; nested subagents with states and settings', () => {
+  test('Sessions panel (#103, #215): subagents directly under the row; nested ones with states and settings', async () => {
     const session = sessionRows(api.sessionsPanel.provider.sessionElement(sessionId));
     assert.deepEqual(
-      session.map((r) => [r.label, r.icon, r.collapsible]),
-      [
-        ['Config', 'settings-gear', vscode.TreeItemCollapsibleState.Collapsed],
-        ['Subagents', 'type-hierarchy-sub', vscode.TreeItemCollapsibleState.Expanded],
-      ],
+      labels(session),
+      ['Worktree worker', 'Explorer'],
+      'direct children only; no Subagents or Config node (#203, #215)',
     );
-    const subagents = section(session, 'Subagents')!;
-    assert.equal(subagents.description, '2', 'direct children only');
-    const [worker, explorer] = subagents.children;
+    const [worker, explorer] = session;
     assert.equal(worker?.label, 'Worktree worker');
     assert.equal(worker.icon, 'loading', 'the colored status SVG, like a session row');
     assert.match(
@@ -229,31 +258,30 @@ suite('Session Info panel (integration)', () => {
     );
     assert.equal(worker.contextValue, 'sunbeam.subagent worktree cancellable');
     assert.equal(worker.collapsible, vscode.TreeItemCollapsibleState.Collapsed);
-    assert.deepEqual(labels(worker.children), ['Config', 'Subagents']);
+    assert.deepEqual(labels(worker.children), ['Test runner']);
     assert.deepEqual(
-      section(worker.children, 'Config')?.children.map((r) => [r.label, r.contextValue]),
-      [
-        [path.join(workspace, '.worktrees/wt1'), 'sunbeam.subagentField.cwd'],
-        ['Small Model', 'sunbeam.subagentField.model'],
-        ['3k / 100k (3%) · —', 'sunbeam.subagentField.usage'],
-      ],
-      'its own settings, read-only (no sunbeam.field.* menus)',
+      (await settingsRows(provider(), wt())).map((r) => [r.item.label, r.item.contextValue]),
+      [['Small Model', 'sunbeam.readOnlyField.model']],
+      'its own settings in Session Info, read-only (no sunbeam.field.* menus)',
     );
-    const grandchild = section(worker.children, 'Subagents')?.children ?? [];
+    const grandchild = worker.children;
     assert.deepEqual(
       grandchild.map((r) => [r.label, r.icon, r.contextValue]),
       [['Test runner', 'ellipsis', 'sunbeam.subagent finished']],
       'grandchild without state',
     );
+    assert.deepEqual(labels(grandchild[0]?.children), [], 'no children');
     assert.deepEqual(
-      labels(grandchild[0]?.children),
-      ['Config'],
-      'the inherited working directory only; no Subagents node without children',
+      (await infoRows(provider(), infoSection(`grandchild-${sessionId}`, 'environment')))
+        .filter((r) => r.element.type === 'directory')
+        .map((r) => r.item.label),
+      [path.join(workspace, '.worktrees/wt1')],
+      'the working directory inherited from its parent, under Environment',
     );
     assert.deepEqual(
-      section(grandchild[0]!.children, 'Config')?.children.map((r) => r.label),
-      [path.join(workspace, '.worktrees/wt1')],
-      'inherited from its parent',
+      await settingsRows(provider(), `grandchild-${sessionId}`),
+      [],
+      'nothing reported: no Settings rows',
     );
     assert.equal(explorer?.label, 'Explorer');
     assert.equal(explorer.icon, 'pass-filled', 'finished with end_turn, not viewed yet (§6.4)');
@@ -266,9 +294,8 @@ suite('Session Info panel (integration)', () => {
     // Parents resolve for reveal().
     const tree = api.sessionsPanel.provider;
     const wtRow = tree.subagentElement(wt());
-    assert.equal(tree.getParent(wtRow), tree.subagentsElement(sessionId));
-    assert.equal(tree.getParent(tree.subagentsElement(sessionId)), tree.sessionElement(sessionId));
-    assert.equal(tree.getParent(tree.configElement(wt())), wtRow);
+    assert.equal(tree.getParent(wtRow), tree.sessionElement(sessionId));
+    assert.equal(tree.getParent(tree.subagentElement(`grandchild-${sessionId}`)), wtRow);
   });
 
   test('Cancel is offered only when allowed and sends session/cancel with the child id', async () => {
@@ -303,12 +330,17 @@ suite('Session Info panel (integration)', () => {
       `${path.basename(workspace)} › Worktree worker`,
     );
     const tree = await rows();
-    assert.deepEqual(labels(tree), ['Branch', 'Plan', 'Modified Files']);
+    assert.deepEqual(labels(tree), ['Environment', 'Settings', 'Plan', 'Modified Files']);
     assert.deepEqual(
-      section(tree, 'Branch')?.children.map((r) => [r.label, r.description]),
-      [['wt1', 'base: main']],
-      'the worktree branch, based on the parent branch',
+      section(tree, 'Environment')?.children.map((r) => [r.label, r.description]),
+      [
+        ['wt1', 'base: main'],
+        [path.join(workspace, '.worktrees/wt1'), ''],
+        ['3k / 100k (3%) · —', ''],
+      ],
+      'the worktree branch, based on the parent branch, the worktree folder, then Context (#216)',
     );
+    assert.equal(section(tree, 'Settings')?.description, 'read-only', 'subagent settings (#103)');
     assert.deepEqual(labels(section(tree, 'Plan')?.children), ['child step']);
     assert.deepEqual(
       labels(section(tree, 'Modified Files')?.children),
@@ -359,23 +391,21 @@ suite('Session Info panel (integration)', () => {
     await settle();
     await waitFor(() => api.selection.path.length === 1, 3000, 'pop after removal');
     assert.equal(api.selection.focusedId, sessionId);
-    const subagents = section(
-      sessionRows(api.sessionsPanel.provider.sessionElement(sessionId)),
-      'Subagents',
-    );
-    assert.deepEqual(labels(subagents?.children), ['Explorer']);
+    assert.deepEqual(labels(sessionRows(api.sessionsPanel.provider.sessionElement(sessionId))), [
+      'Explorer',
+    ]);
   });
 
   test('Remove hides a finished subagent (#106); its chat still opens; it reappears when it runs again', async () => {
     const tree = api.sessionsPanel.provider;
-    const subagents = () => section(sessionRows(tree.sessionElement(sessionId)), 'Subagents');
-    assert.deepEqual(labels(subagents()?.children), ['Explorer']);
+    const subagents = () => sessionRows(tree.sessionElement(sessionId));
+    assert.deepEqual(labels(subagents()), ['Explorer']);
     // The Info Panel drilled into it pops back to the session on Remove.
     await api.sessionsPanel.select(plain());
     assert.deepEqual(api.selection.path, [sessionId, plain()]);
 
     await vscode.commands.executeCommand('sunbeam.removeSubagent', tree.subagentElement(plain()));
-    assert.equal(subagents(), undefined, 'no Subagents node without remaining rows');
+    assert.deepEqual(subagents(), [], 'no rows left');
     assert.equal(tree.isShown(plain()), false);
     assert.ok(api.store.get(plain()), 'still in memory');
     await waitFor(() => api.selection.path.length === 1, 3000, 'pop after Remove');
@@ -392,9 +422,9 @@ suite('Session Info panel (integration)', () => {
     ]);
     await settle();
     assert.ok(tree.isShown(plain()), 'reappears when it runs again');
-    const [explorer] = subagents()?.children ?? [];
+    const [explorer] = subagents();
     assert.equal(explorer?.label, 'Explorer');
-    assert.equal(subagents()?.description, '1');
+    assert.equal(subagents().length, 1);
     assert.doesNotMatch(String(explorer.contextValue), /\bfinished\b/);
     await vscode.commands.executeCommand('sunbeam.removeSubagent', tree.subagentElement(plain()));
     assert.ok(tree.isShown(plain()), 'Remove ignores a running subagent');
@@ -409,7 +439,7 @@ suite('Session Info panel (integration)', () => {
     ]);
     await settle();
     assert.ok(tree.isShown(plain()));
-    assert.match(String(subagents()?.children[0]?.contextValue), /\bfinished\b/);
+    assert.match(String(subagents()[0]?.contextValue), /\bfinished\b/);
   });
 
   test('ACP v2 subagents show in the Sessions panel too (#103)', async () => {
@@ -437,12 +467,12 @@ suite('Session Info panel (integration)', () => {
       await api.sessions.prompt(v2.id, 'go');
       await settle();
       const session = sessionRows(api.sessionsPanel.provider.sessionElement(v2.id));
-      assert.deepEqual(labels(session), ['Config', 'Subagents']);
-      const [explorer] = section(session, 'Subagents')?.children ?? [];
+      assert.deepEqual(labels(session), ['Explorer']);
+      const [explorer] = session;
       assert.equal(explorer?.label, 'Explorer');
       assert.match(String(explorer.contextValue), /^sunbeam\.subagent\b.*\bcancellable\b/);
       assert.deepEqual(
-        section(explorer.children, 'Subagents')?.children.map((r) => [r.label, r.icon]),
+        explorer.children.map((r) => [r.label, r.icon]),
         [['Nested helper', 'debug-disconnect']],
         'a nested child with state unknown',
       );
@@ -461,12 +491,280 @@ suite('Session Info panel (integration)', () => {
     }
   });
 
-  test('Branch section shows the git branch and the base captured at session start', async () => {
+  test('Environment shows the git branch and the base captured at session start', async () => {
     assert.equal(api.store.getSession(sessionId)?.record.baseRef, 'main');
-    const branch = section(await rows(), 'Branch');
+    const environment = section(await rows(), 'Environment');
     assert.deepEqual(
-      branch?.children.map((r) => [r.label, r.description, r.contextValue]),
-      [['main', 'base: main', 'sunbeam.info.branch']],
+      environment?.children[0] && [
+        environment.children[0].label,
+        environment.children[0].description,
+        environment.children[0].contextValue,
+      ],
+      ['main', 'base: main', 'sunbeam.info.branch'],
     );
+  });
+});
+
+suite('Modified Files letters (integration, #175)', () => {
+  /** A promise resolved from outside: one git read the test finishes when it wants. */
+  interface Pending {
+    resolve(changes: ChangedFile[]): void;
+  }
+
+  test('only the newest read sets the letters, and a removed session loses them', async () => {
+    const cwd = await fs.realpath(os.tmpdir());
+    const file = path.join(cwd, 'sunbeam-175.txt');
+    const id = `letters-${Date.now()}`;
+    const at = new Date().toISOString();
+    const store = new SessionStore({ logger: new MemoryLogger(), debounceMs: 1 });
+    store.addSession(
+      {
+        id,
+        harnessId: 'mock',
+        cwd,
+        additionalDirectories: [],
+        archived: false,
+        createdAt: at,
+        lastSeenAt: at,
+      },
+      { connected: false },
+    );
+    store.recordFileWrite(id, file);
+    store.flush();
+    const selection = new SelectionService();
+    selection.set(id);
+    // Git reads finish in the order the test chooses.
+    const reads: Pending[] = [];
+    const git = {
+      branchInfo: () => Promise.resolve(undefined),
+      workingChanges: () =>
+        new Promise<ChangedFile[]>((resolve) => {
+          reads.push({ resolve });
+        }),
+    };
+    const decorations = new InfoFileDecorations();
+    const provider = new InfoTreeProvider(
+      store,
+      selection,
+      // A stub with only the methods the agent view reads; the provider's type is the whole service.
+      git as unknown as GitService,
+      decorations,
+      () => false,
+    );
+    const letter = () => decorations.provideFileDecoration(infoFileUri(id, file))?.badge;
+    const section: InfoElement = { type: 'section', nodeId: id, section: 'files' };
+    try {
+      // Two overlapping reads: the older one (before a commit) finishes last. Each awaits a folder check before
+      // git, so the newer one starts once the older one waits on git: `reads` is then in call order.
+      const older = provider.getChildren(section);
+      await waitFor(() => reads.length === 1, 5_000, 'older read waits on git');
+      const newer = provider.getChildren(section);
+      await waitFor(() => reads.length === 2, 5_000, 'newer read waits on git');
+      reads[1]!.resolve([]);
+      await newer;
+      assert.equal(letter(), undefined, 'the newest read: clean');
+      reads[0]!.resolve([{ path: file, status: 'M' }]);
+      await older;
+      assert.equal(letter(), undefined, 'the older read finishing last sets nothing');
+
+      // A read sets the letter; removing the session drops it, and a read still running sets nothing.
+      const current = provider.getChildren(section);
+      await waitFor(() => reads.length === 3, 5_000, 'third read started');
+      reads[2]!.resolve([{ path: file, status: 'M' }]);
+      await current;
+      assert.equal(letter(), 'M');
+      const late = provider.getChildren(section);
+      await waitFor(() => reads.length === 4, 5_000, 'fourth read started');
+      store.removeSession(id);
+      store.flush();
+      await waitFor(() => letter() === undefined, 5_000, 'letters of the removed session dropped');
+      reads[3]!.resolve([{ path: file, status: 'M' }]);
+      await late;
+      assert.equal(letter(), undefined, 'a read finishing after the removal sets nothing');
+    } finally {
+      provider.dispose();
+      decorations.dispose();
+    }
+  });
+});
+
+suite('Environment directories (integration, #203)', () => {
+  test('working and additional directories (repeats once), missing ones flagged; copy actions use the row', async () => {
+    const ext = vscode.extensions.getExtension<SunbeamApi>(EXTENSION_ID);
+    assert.ok(ext);
+    await ext.activate();
+    const cwd = await fs.realpath(os.tmpdir());
+    const extra = await fs.mkdtemp(path.join(cwd, 'sunbeam-203-'));
+    const gone = path.join(cwd, `sunbeam-203-gone-${Date.now()}`);
+    const id = `env-${Date.now()}`;
+    const at = new Date().toISOString();
+    const store = new SessionStore({ logger: new MemoryLogger(), debounceMs: 1 });
+    store.addSession(
+      {
+        id,
+        harnessId: 'mock',
+        cwd,
+        // A repeated path (imported sessions, subagent updates) gets one row: tree item ids must be unique.
+        additionalDirectories: [extra, gone, extra],
+        archived: false,
+        createdAt: at,
+        lastSeenAt: at,
+      },
+      { connected: false },
+    );
+    store.flush();
+    const selection = new SelectionService();
+    selection.set(id);
+    const git = { branchInfo: () => Promise.resolve(undefined) };
+    const decorations = new InfoFileDecorations();
+    const provider = new InfoTreeProvider(
+      store,
+      selection,
+      // A stub with only the method Environment reads; the provider's type is the whole service.
+      git as unknown as GitService,
+      decorations,
+      () => false,
+    );
+    try {
+      const top = await provider.getChildren();
+      assert.deepEqual(
+        top.map((e) => (e.type === 'section' ? e.section : e.type)),
+        ['environment', 'mcp', 'files'],
+        'Environment without git; no Settings before the agent reports any',
+      );
+      const env = await infoRows(provider, infoSection(id, 'environment'));
+      assert.deepEqual(
+        env.map((r) => [r.item.label, r.item.description, r.item.contextValue, r.item.id]),
+        [
+          [cwd, '', 'sunbeam.info.directory.cwd', `${id}/environment/cwd`],
+          [
+            extra,
+            'additional',
+            'sunbeam.info.directory.additional',
+            `${id}/environment/dir/${extra}`,
+          ],
+          [
+            gone,
+            'additional · not found',
+            'sunbeam.info.directory.additional',
+            `${id}/environment/dir/${gone}`,
+          ],
+        ],
+        'no branch row outside git',
+      );
+      assert.equal(
+        (await provider.getTreeItem(top[0]!)).contextValue,
+        'sunbeam.info.section.environment',
+        'no branch review actions without a branch',
+      );
+
+      await vscode.commands.executeCommand('sunbeam.info.copyDirectoryPath', env[1]!.element);
+      assert.equal(await vscode.env.clipboard.readText(), extra, 'the additional row');
+      await vscode.commands.executeCommand('sunbeam.copyWorkingDirectory', env[2]!.element);
+      assert.equal(
+        await vscode.env.clipboard.readText(),
+        gone,
+        'a directory row names its own path',
+      );
+    } finally {
+      provider.dispose();
+      decorations.dispose();
+      await fs.rm(extra, { recursive: true, force: true });
+    }
+  });
+  /** A provider over a plain store, focused on `focus`. */
+  function standalone(store: SessionStore, focus: string[]) {
+    const selection = new SelectionService();
+    selection.set(focus[0]);
+    for (const id of focus.slice(1)) selection.drill(id);
+    const decorations = new InfoFileDecorations();
+    const git = { branchInfo: () => Promise.resolve(undefined) };
+    const provider = new InfoTreeProvider(
+      store,
+      selection,
+      // A stub with only the method Environment reads; the provider's type is the whole service.
+      git as unknown as GitService,
+      decorations,
+      () => false,
+    );
+    return {
+      provider,
+      dispose: () => {
+        provider.dispose();
+        decorations.dispose();
+      },
+    };
+  }
+
+  function record(id: string, cwd: string, extra: Partial<SessionRecord> = {}): SessionRecord {
+    const at = new Date().toISOString();
+    return {
+      id,
+      harnessId: 'mock',
+      cwd,
+      additionalDirectories: [],
+      archived: false,
+      createdAt: at,
+      lastSeenAt: at,
+      ...extra,
+    };
+  }
+
+  test('a drilled-in subagent follows the directories its parent changes', async () => {
+    const cwd = await fs.realpath(os.tmpdir());
+    const id = `inherit-${Date.now()}`;
+    const store = new SessionStore({ logger: new MemoryLogger(), debounceMs: 1 });
+    store.addSession(record(id, cwd), { connected: true });
+    store.apply(id, [
+      { type: 'SubagentUpsert', childId: `${id}-p`, patch: { additionalDirectories: ['/a'] } },
+    ]);
+    store.apply(`${id}-p`, [{ type: 'SubagentUpsert', childId: `${id}-c`, patch: {} }]);
+    store.flush();
+    const { provider, dispose } = standalone(store, [id, `${id}-p`, `${id}-c`]);
+    let refreshes = 0;
+    provider.onDidChangeTreeData(() => refreshes++);
+    const dirs = async () =>
+      (await infoRows(provider, infoSection(`${id}-c`, 'environment')))
+        .filter((r) => r.element.type === 'directory')
+        .map((r) => r.item.label);
+    try {
+      await provider.getChildren();
+      assert.deepEqual(await dirs(), [cwd, '/a'], 'inherited from the parent subagent');
+      store.apply(id, [{ type: 'SubagentUpsert', childId: `${id}-p`, patch: { title: 'Parent' } }]);
+      store.flush();
+      assert.equal(refreshes, 0, "an ancestor's other changes do not refresh");
+      store.apply(id, [
+        { type: 'SubagentUpsert', childId: `${id}-p`, patch: { additionalDirectories: ['/b'] } },
+      ]);
+      store.flush();
+      await waitFor(() => refreshes > 0, 2000, 'refresh after the inherited roots changed');
+      await provider.getChildren();
+      assert.deepEqual(await dirs(), [cwd, '/b']);
+    } finally {
+      dispose();
+    }
+  });
+
+  test('read-only Settings: Agent Instructions does not open the setting for a delegate', async () => {
+    const cwd = await fs.realpath(os.tmpdir());
+    const caller = `caller-${Date.now()}`;
+    const id = `delegate-${Date.now()}`;
+    const store = new SessionStore({ logger: new MemoryLogger(), debounceMs: 1 });
+    store.addSession(record(caller, cwd), { connected: true });
+    store.addSession(record(id, cwd, { delegate: { callerId: caller } }), {
+      connected: true,
+      agentInstructions: { status: 'sent', text: 'Keep a checklist' },
+    });
+    store.flush();
+    const { provider, dispose } = standalone(store, [id]);
+    try {
+      // A Settings row of its own (#218), not under an Other Settings row.
+      const [instructions] = await settingsRows(provider, id);
+      assert.equal(instructions?.item.label, 'Agent Instructions');
+      assert.equal(instructions.item.contextValue, 'sunbeam.readOnlyField.agentInstructions');
+      assert.equal(instructions.item.command, undefined, 'no link to the editable setting');
+    } finally {
+      dispose();
+    }
   });
 });

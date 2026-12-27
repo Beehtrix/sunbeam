@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { isReviewPrompt } from '../../src/chat/reviewCommands';
-import { BUILTIN_PROMPTS, REVIEW_PROMPT_IDS } from '../../src/prompts/builtins';
+import {
+  BUILTIN_PROMPTS,
+  COMMITTEE_PROMPT_ID,
+  GITHUB_PROMPT_IDS,
+  REVIEW_PROMPT_IDS,
+} from '../../src/prompts/builtins';
 import {
   activePrompts,
   bodyFor,
@@ -10,12 +15,13 @@ import {
   nameError,
   parseUserLibrary,
   promptForBuiltin,
+  repositoryReplacement,
   resetBuiltin,
   saveUserPrompt,
   type UserLibraryState,
   workspacePromptId,
 } from '../../src/prompts/libraryModel';
-import { promptGroups, promptRow } from '../../src/prompts/presentation';
+import { composerPrompts, promptGroups, promptRow } from '../../src/prompts/presentation';
 import { parsePromptFile, promptFileName, serializePromptFile } from '../../src/prompts/promptFile';
 import { type PromptContent } from '../../src/prompts/types';
 import {
@@ -23,6 +29,7 @@ import {
   expandVariables,
   FINDING_FORMAT_INTRO,
   FINDINGS_BLOCK,
+  isGitHubBody,
   usedVariables,
 } from '../../src/prompts/variables';
 
@@ -65,15 +72,35 @@ suite('Prompt Library: variables (#131)', () => {
 });
 
 suite('Prompt Library: built-ins (#131)', () => {
-  test('ships the four required review prompts, Review project and Improve prompt (#134)', () => {
+  test('ships the required review prompts (#248: the committee too), Review project and Improve prompt (#134)', () => {
     const required = BUILTIN_PROMPTS.filter((p) => p.required).map((p) => p.id);
-    assert.deepEqual(required.sort(), Object.values(REVIEW_PROMPT_IDS).sort());
+    assert.deepEqual(
+      required.sort(),
+      [
+        ...Object.values(REVIEW_PROMPT_IDS),
+        COMMITTEE_PROMPT_ID,
+        ...Object.values(GITHUB_PROMPT_IDS),
+      ].sort(),
+    );
     assert.ok(BUILTIN_PROMPTS.some((p) => p.id === 'review-project' && !p.required));
-    for (const p of BUILTIN_PROMPTS)
-      assert.ok(
-        usedVariables(p.body).includes(p.id === 'improve-prompt' ? 'input' : 'findings'),
-        p.id,
-      );
+    // The review prompts are review turns, Improve prompt a transform (the #223 command prompts: slashFallback).
+    for (const id of [...Object.values(REVIEW_PROMPT_IDS), 'review-project', 'improve-prompt']) {
+      const p = BUILTIN_PROMPTS.find((b) => b.id === id)!;
+      assert.ok(usedVariables(p.body).includes(id === 'improve-prompt' ? 'input' : 'findings'), id);
+    }
+  });
+
+  test('GitHub prompts (#154): fill their item, Review PR is a review turn, none in the // list', () => {
+    const body = (id: string) => BUILTIN_PROMPTS.find((b) => b.id === id)!.body;
+    assert.ok(usedVariables(body(GITHUB_PROMPT_IDS.issue)).includes('issue'));
+    for (const id of [GITHUB_PROMPT_IDS.pullRequest, GITHUB_PROMPT_IDS.review])
+      assert.ok(usedVariables(body(id)).includes('pullRequest'), id);
+    assert.ok(usedVariables(body(GITHUB_PROMPT_IDS.review)).includes('findings'));
+    const listed = composerPrompts(lib()).map((p) => p.id);
+    for (const id of Object.values(GITHUB_PROMPT_IDS)) assert.ok(!listed.includes(id), id);
+    assert.ok(listed.includes('review-branch'));
+    assert.equal(isGitHubBody('{{ pullRequest }}'), true);
+    assert.equal(isGitHubBody('{{base}} {{issues}}'), false);
   });
 
   test('every built-in appears unedited in an empty library', () => {
@@ -179,6 +206,42 @@ suite('Prompt Library: repository prompts (#131)', () => {
     const shipped = l.prompts.find((p) => p.id === 'review-branch')!;
     assert.equal(shipped.shadowedBy, workspacePromptId(file('review branch').file));
     assert.ok(!activePrompts(l).includes(shipped));
+  });
+
+  test('a user prompt named like an active repository prompt needs a confirmation (#133)', () => {
+    const user = saveUserPrompt(EMPTY_USER_LIBRARY, 'user:1', content('Team prompt'));
+    const l = effectiveLibrary({
+      user,
+      workspace: [file('Team prompt'), file('Review commit')],
+      trusted: false,
+    });
+    const ws = l.prompts.find((p) => p.source === 'workspace' && p.name === 'Team prompt')!;
+    // A new user prompt, or a rename to that name: the repository prompt is named, whatever the case.
+    assert.equal(repositoryReplacement(l, ' team PROMPT ', 'user'), ws);
+    const other = effectiveLibrary({
+      user: saveUserPrompt(user, 'user:2', content('Other')),
+      workspace: [file('Team prompt')],
+      trusted: true,
+    });
+    assert.equal(
+      repositoryReplacement(other, 'Team prompt', 'user', 'user:2')?.name,
+      'Team prompt',
+    );
+    // Re-saving a prompt that already had the name is not a new clash.
+    assert.equal(repositoryReplacement(l, 'team prompt', 'user', 'user:1'), undefined);
+    // Repository targets are checked by nameError; unrelated names are fine.
+    assert.equal(repositoryReplacement(l, 'Team prompt', 'workspace'), undefined);
+    assert.equal(repositoryReplacement(l, 'Mine', 'user'), undefined);
+    // An ignored repository prompt (an untrusted replacement of a required one) hides nothing.
+    assert.equal(repositoryReplacement(l, 'Review commit', 'user'), undefined);
+    assert.ok(l.ignored.some((i) => i.name === 'Review commit'));
+    // A required prompt renamed to it: in an untrusted workspace the repository prompt is the one ignored
+    // (#133 review); in a trusted one it replaces the required prompt.
+    assert.equal(repositoryReplacement(l, 'Team prompt', 'user', 'review-branch'), undefined);
+    assert.equal(
+      repositoryReplacement(other, 'Team prompt', 'user', 'review-branch')?.name,
+      'Team prompt',
+    );
   });
 
   test('replacing a required prompt needs a trusted workspace; other repository prompts do not', () => {

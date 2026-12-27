@@ -72,7 +72,14 @@ suite('Chat composer button row (integration, #91)', function () {
           'mic',
           "Dictate: starts your system's dictation (macOS Dictation, Windows voice typing), which types here",
         ],
-        ['review', 'sunbeam-prompt-code-review', 'Review changes…'],
+        ['reset-session', 'refresh', "Reset session: a new session takes this one's place"],
+        ['review', 'sunbeam-prompt-code-review', 'Review branch'],
+        // #248: off without review presets, saying why.
+        [
+          'review-committee',
+          'sunbeam-prompt-organization',
+          'Review branch with committee: No review presets are available. Choose the presets code reviews run on in Manage Presets.',
+        ],
       ],
     );
     assert.deepEqual(

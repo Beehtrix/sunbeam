@@ -13,13 +13,24 @@ import { Limiter } from '../util/limiter';
 import { type InternalEvent } from './events';
 import { errorMessage, type Logger } from '../util/logger';
 import { createAdapter, type ProtocolAdapter } from './adapters/adapters';
-import { isClearCommand, settingsCommand } from './commands';
+import {
+  agentRefusesNewConversation,
+  isClearCommand,
+  isNewConversationRefusal,
+  newConversationCommand,
+  settingsCommand,
+} from './commands';
 import { normalizeConfigOptions } from './adapters/common';
-import { type StartOptions } from '../harness/startOptions';
+import {
+  type InitialConfigOption,
+  type StartOptions,
+  storedRemoteControl,
+  withChosenOptions,
+} from '../harness/startOptions';
 import { type McpServerSpec, type SessionRoots } from '../acp/types';
-import { filterBySupport, type SkippedMcpServer } from '../mcp/mcpServers';
+import { filterBySupport, type McpSelection, type SkippedMcpServer } from '../mcp/mcpServers';
 import { type ResolvedMcpServers } from '../mcp/resolveMcpServers';
-import { LEGACY_MODE_OPTION_ID } from './config';
+import { LEGACY_MODE_OPTION_ID, recordStartConfig, recordStartMcpServers } from './config';
 import {
   cacheSnapshot,
   DEFAULT_TRANSCRIPT_CACHE_ITEMS,
@@ -35,8 +46,12 @@ import {
   type QueuedPrompt,
   type SessionLive,
   type SessionRecord,
+  type DelegateInfo,
+  delegateOf,
   type TemporaryInfo,
   temporaryOf,
+  type McpSetupState,
+  type TurnScope,
 } from './types';
 
 /**
@@ -74,6 +89,19 @@ export function promptContent(
   return { body, blocks, input: [{ type: 'text', text: body }, ...blocks], skippedImages };
 }
 
+/**
+ * Whether nothing is left to send (#145): only images were attached, with no text, and the agent does not accept
+ * images. Sending would start a turn with an empty prompt, so nothing is sent; the "not sent" notice says why. The
+ * prompt is not handed back to the composer: its images could not be put back either (#145 review).
+ */
+function nothingToSend(content: {
+  body: string;
+  blocks: PromptBlock[];
+  skippedImages: number;
+}): boolean {
+  return content.skippedImages > 0 && content.body.trim() === '' && content.blocks.length === 0;
+}
+
 /** A notice for images left out of a prompt because the agent does not accept them (#59). */
 function skippedImagesNotice(count: number): InternalEvent[] {
   return count
@@ -92,6 +120,8 @@ function skippedImagesNotice(count: number): InternalEvent[] {
 const INVALID_PARAMS = -32602;
 /** Pages of `session/list` read at most per folder when importing. */
 const MAX_LIST_PAGES = 20;
+/** #303: how long a stop waits for the agent to end a running turn after `session/cancel`, before closing. */
+const STOP_TURN_WAIT_MS = 1000;
 
 function errorCode(err: unknown): number | undefined {
   const code = (err as { code?: unknown } | undefined)?.code;
@@ -122,7 +152,13 @@ interface ConnectionProvider {
     sessionCwd: string,
     forSession?: string,
     variant?: LaunchVariant,
+    options?: { skipReadyWait?: boolean },
   ): Promise<AcpConnection>;
+  /**
+   * #182: waits for the harness's initial registry load / local CLI detection when needed, called before
+   * acquiring a reconnect concurrency slot so non-registry sessions never queue behind a slow fetch.
+   */
+  ensureHarnessReady?(harnessId: string, variant?: LaunchVariant): Promise<void>;
 }
 
 type LaunchVariant = NonNullable<SessionRecord['launchVariant']>;
@@ -165,10 +201,30 @@ export interface SessionServiceOptions {
   /** Whether a working directory still exists (tests replace it). */
   directoryExists?: ((dir: string) => Promise<boolean>) | undefined;
   /**
-   * Start options of a harness (#28): its defaults merged with preset `presetId`. Read again at every reconnect,
-   * so `_meta` and re-run commands follow the current settings.
+   * Why a harness may not start new sessions (#160: `"enabled": false`), else undefined. Reconnecting is not
+   * affected, so existing sessions of a disabled harness keep working.
    */
-  startOptions?: ((harnessId: string, presetId: string | undefined) => StartOptions) | undefined;
+  startBlocked?: ((harnessId: string) => string | undefined) | undefined;
+  /**
+   * #178: starts a session in place of `id` for a `/clear` (or `/reset`, `/new`) the agent refuses, with
+   * `firstPrompt` (the text after the command, may be empty) as its first prompt. `refused`: the agent already
+   * answered with its refusal, so the user is asked first. Unset: the command goes to the agent as typed.
+   */
+  newConversation?:
+    | ((id: string, firstPrompt: string, how: 'intercepted' | 'refused') => Promise<void>)
+    | undefined;
+  /**
+   * Start options of a harness (#28): its defaults merged with preset `presetId`, with Remote Control turned on or
+   * off by `remoteControl` (#222; undefined: as the preset has it). Read again at every reconnect, so `_meta` and
+   * re-run commands follow the current settings.
+   */
+  startOptions?:
+    | ((
+        harnessId: string,
+        presetId: string | undefined,
+        remoteControl: boolean | undefined,
+      ) => StartOptions)
+    | undefined;
   /**
    * Agent instructions of a harness (#55): text appended to the agent's system prompt, undefined when turned off.
    * Read at every setup (new, load, resume), so a reconnect sends the current text.
@@ -178,19 +234,22 @@ export interface SessionServiceOptions {
    * MCP servers of a harness for a session in `cwd` (#66). Read at every setup (new, load, resume), so a
    * reconnect sends the current configuration.
    */
-  mcpServers?: ((harnessId: string, cwd: string) => Promise<ResolvedMcpServers>) | undefined;
+  mcpServers?:
+    | ((harnessId: string, cwd: string, selection: McpSelection) => Promise<ResolvedMcpServers>)
+    | undefined;
   /** Configured MCP servers that were not sent (unsupported transport, command not found), per setup. */
   onMcpServersSkipped?: ((harnessId: string, skipped: SkippedMcpServer[]) => void) | undefined;
   /**
    * The built-in Sunbeam MCP server for a setup (#66): its `mcpServers` entry bound to the session's roots, or
    * undefined when off. Read at every setup; the registration ends with the connection. `caller` names the
-   * session once known (#158: a new session's id arrives with the `session/new` answer).
+   * session once known (#158: a new session's id arrives with the `session/new` answer); a `delegate` (#29) gets
+   * no delegation tools.
    */
   builtinMcp?:
     | ((
         connection: AcpConnection,
         roots: SessionRoots,
-        caller: () => string | undefined,
+        session: { caller: () => string | undefined; delegate: boolean },
       ) => Promise<McpServerSpec | undefined>)
     | undefined;
 }
@@ -204,7 +263,21 @@ export type ReconnectOutcome =
   | 'alreadyConnected'
   | 'missingFolder'
   | 'cannotReconnect'
+  /** #302: archived while it reconnected; the reconnect was abandoned and the session stays closed. */
+  | 'archived'
   | 'failed';
+
+/** #302: a reconnect in flight. */
+interface ReconnectAttempt {
+  /**
+   * The archived flag last seen. Archiving (false → true) abandons the attempt; a session already archived when
+   * its reconnect began is reconnected on purpose (e.g. from its chat) until it is archived again.
+   */
+  archived: boolean;
+  abandoned: boolean;
+  /** The agent while `session/load` or `session/resume` runs: shut down when the attempt is abandoned. */
+  loading?: AcpConnection | undefined;
+}
 
 /** #152: a session that never ran a prompt was replaced by a new one on reconnect. */
 export interface SessionReplacement {
@@ -229,6 +302,10 @@ export class SessionService {
    */
   private readonly runId = Date.now().toString(36);
   private readonly reconnects = new Map<string, Promise<ReconnectOutcome>>();
+  /** #302: the reconnects in flight; archiving the session abandons one (see `noteArchive`). */
+  private readonly attempts = new Map<string, ReconnectAttempt>();
+  /** Sessions whose reconnect leaves the `rerunOnReconnect` commands to the caller (#29). */
+  private readonly deferredStartup = new Set<string>();
   /** Sessions restored from an earlier window that no reconnect was attempted for yet. */
   private readonly restored = new Set<string>();
   private readonly limiter: Limiter;
@@ -238,6 +315,17 @@ export class SessionService {
   private readonly replaceEmitter = new Emitter<SessionReplacement>();
   /** #152: a reconnect started a new session in place of one that never ran a prompt (chat tabs follow it). */
   readonly onDidReplaceSession = this.replaceEmitter.event;
+  private readonly stopEmitter = new Emitter<string>();
+  /** #183: the last turn end seen per top-level session, to refresh the quota once per turn. */
+  private readonly turnEnds = new Map<string, string>();
+  /** #180: old session → the session taking its place, from the hand-off until the replacement ends. */
+  private readonly handOffs = new Map<string, string>();
+  /** #180: replacements whose queue waits for their startup (first prompt) before it drains. */
+  private readonly held = new Set<string>();
+  /** The user (or Sunbeam) asked a top-level session's turn to stop: Cancel or Close (#29 records it as cancelled). */
+  readonly onDidRequestStop = this.stopEmitter.event;
+  /** #303: connections shut down on purpose (Archive, Close, Delete, Forget): a prompt they cut off is no error. */
+  private readonly stopped = new WeakSet<AcpConnection>();
 
   constructor(private readonly options: SessionServiceOptions) {
     this.now = options.now ?? (() => new Date());
@@ -246,6 +334,7 @@ export class SessionService {
     this.disposables.push(
       store.onDidChangeRecord((r) => {
         records.upsert(r);
+        this.noteArchive(r.id, r.archived);
       }),
       store.onDidChangeSession((c) => {
         // A replay in progress must not overwrite the cache: if it fails, the cache is shown again.
@@ -253,28 +342,87 @@ export class SessionService {
           this.scheduleCache(c.sessionId);
         if (c.keys.some((k) => k === 'state' || k === 'queue' || k === 'connection'))
           this.drainQueue(c.sessionId);
+        if (c.keys.includes('state')) this.noteTurn(c.sessionId);
       }),
     );
   }
 
+  /**
+   * #183: a turn of a top-level session ended: ask its agent for a fresh quota snapshot (the agent also pushes
+   * updates, but not every agent after every turn).
+   */
+  private noteTurn(id: string): void {
+    const node = this.options.store.getSession(id);
+    // The end time, not the running state: change events are batched, so a short turn may never show as running.
+    const ended = node?.lastTurnEndedAt;
+    if (!node || !ended || this.turnEnds.get(id) === ended) return;
+    this.turnEnds.set(id, ended);
+    if (node.connected && node.capabilities?.quota) void this.refreshQuota(id);
+  }
+
   /** Busy: a turn is running or waits for the user; a prompt sent now is queued instead. */
   private isBusy(node: SessionLive): boolean {
-    return turnActive(node);
+    return (
+      node.replacing === true ||
+      this.held.has(node.record.id) ||
+      turnActive(node) ||
+      this.isStopping(node.record.id)
+    );
+  }
+
+  /** #303: the session's connection is being shut down on purpose: no new prompt may reach it. */
+  private isStopping(id: string): boolean {
+    const connection = this.connections.get(id);
+    return connection !== undefined && this.stopped.has(connection);
+  }
+
+  /** #180: the session that now takes input sent to `id` (itself, unless a replacement took it over). */
+  private target(id: string): string {
+    const seen = new Set<string>();
+    let current = id;
+    for (
+      let next = this.handOffs.get(current);
+      next && !seen.has(next);
+      next = this.handOffs.get(current)
+    ) {
+      seen.add(current);
+      current = next;
+    }
+    return current;
   }
 
   /**
    * Sends a prompt now when the session is idle, else queues it until the current turn ends (like a CLI
    * agent's type-ahead). Prompts already queued go first, so the order is kept. A settings command typed
    * during a turn (`/model sonnet`) is applied at once as a config change instead, and the turn goes on (#56).
+   * `title`: a generated prompt's name (#231), its message shown collapsed.
    */
-  async submit(id: string, text: string, attachments: PromptAttachment[] = []): Promise<void> {
+  async submit(
+    sentTo: string,
+    text: string,
+    attachments: PromptAttachment[] = [],
+    { title, turn }: { title?: string | undefined; turn?: TurnScope | undefined } = {},
+  ): Promise<void> {
+    const id = this.target(sentTo);
     const node = this.requireTopLevel(id, 'Prompting');
-    if (this.isBusy(node) || node.queuedPrompts.length > 0) {
-      if (!attachments.length && (await this.applySettingsCommand(id, text))) return;
-      this.options.store.enqueuePrompt(id, text, attachments);
+    // #178: a second `/clear` while the first one's replacement starts would replace the new session again.
+    if ((node.replacing || sentTo !== id) && newConversationCommand(text)) {
+      this.options.logger.info(
+        `Session ${id}: ${text.trim()} ignored; a new session is already starting`,
+      );
       return;
     }
-    await this.prompt(id, text, attachments);
+    if (this.isBusy(node) || node.queuedPrompts.length > 0) {
+      // #303: queued for the composer, which gets it back once the session has closed.
+      if (this.isStopping(id)) {
+        this.options.store.enqueuePrompt(id, text, attachments, title, turn);
+        return;
+      }
+      if (!attachments.length && (await this.applySettingsCommand(id, text))) return;
+      this.options.store.enqueuePrompt(id, text, attachments, title, turn);
+      return;
+    }
+    await this.prompt(id, text, attachments, { userInput: true, title, turn });
   }
 
   /**
@@ -316,7 +464,11 @@ export class SessionService {
     const next = store.takeQueuedPrompt(id);
     if (!next) return;
     // `prompt` marks the turn in flight before its first await, so the next change does not send another.
-    void this.prompt(id, next.text, next.attachments).catch((err: unknown) => {
+    void this.prompt(id, next.text, next.attachments, {
+      userInput: true,
+      title: next.title,
+      turn: next.turn,
+    }).catch((err: unknown) => {
       logger.error(`Queued prompt failed for ${id}: ${errorMessage(err)}`);
     });
   }
@@ -353,11 +505,21 @@ export class SessionService {
     > = {},
     start: {
       presetId?: string | undefined;
+      /** #222: the New Session Remote Control checkbox; undefined: as the preset has it. */
+      remoteControl?: boolean | undefined;
       title?: string | undefined;
       /** A temporary session (#134). */
       temporary?: TemporaryInfo | undefined;
+      /** A delegate session (#29). */
+      delegate?: DelegateInfo | undefined;
+      /** #212: settings chosen in New Session; they win over the preset's per option. */
+      configOptions?: InitialConfigOption[] | undefined;
+      /** #159: the MCP servers chosen in New Session (Default or a Custom list); undefined: as the preset has it. */
+      mcpServers?: McpSelection | undefined;
     } = {},
   ): Promise<SessionLive> {
+    const blocked = this.options.startBlocked?.(harnessId);
+    if (blocked) throw new Error(blocked);
     const connection = await this.options.connections.connect(harnessId, cwd);
     return this.createSession(connection, harnessId, cwd, additionalDirectories, origin, start);
   }
@@ -371,20 +533,44 @@ export class SessionService {
     origin: SessionOrigin,
     start: {
       presetId?: string | undefined;
+      /** #222: the New Session Remote Control checkbox; undefined: as the preset has it. */
+      remoteControl?: boolean | undefined;
       title?: string | undefined;
       temporary?: TemporaryInfo | undefined;
+      delegate?: DelegateInfo | undefined;
+      configOptions?: InitialConfigOption[] | undefined;
+      mcpServers?: McpSelection | undefined;
     },
   ): Promise<SessionLive> {
-    const opts = this.startOptionsFor(harnessId, start.presetId);
+    const opts = withChosenOptions(
+      this.startOptionsFor(harnessId, start.presetId, start.remoteControl),
+      start.configOptions,
+    );
+    // #212: a legacy mode chosen in New Session is no config option: it is set once the session exists.
+    // A chosen legacy mode is the final word on the mode: a preset's `mode` (the same setting under the presets'
+    // name) is neither sent in `session/new` nor applied before it.
+    const legacyMode = opts.configOptions.filter((o) => o.configId === LEGACY_MODE_OPTION_ID);
+    const initialOptions = opts.configOptions.filter(
+      (o) =>
+        o.configId !== LEGACY_MODE_OPTION_ID && !(legacyMode.length > 0 && o.configId === 'mode'),
+    );
     const instructions = this.agentInstructionsFor(harnessId, connection);
+    // #159: the session's choice, else the preset's Custom list, else Default.
+    const mcpSelection: McpSelection = start.mcpServers ?? opts.mcpServers ?? 'default';
     // The built-in MCP server learns the session's id once `session/new` answers.
     const created: { id?: string } = {};
-    const mcpServers = await this.mcpServersFor(
+    const {
+      servers: mcpServers,
+      builtin: sunbeamMcp,
+      setup: mcpSetup,
+    } = await this.mcpServersFor(
       harnessId,
       { cwd, additionalDirectories },
       connection,
+      mcpSelection,
       undefined,
       () => created.id,
+      start.delegate !== undefined,
     );
     // Updates can follow the `session/new` response before the session is attached (e.g. Claude Agent's
     // slash commands, ~2 ms later, while the base ref is read): keep them and apply them on attach (#56).
@@ -395,7 +581,7 @@ export class SessionService {
       setup = await connection.newSession({
         cwd,
         additionalDirectories,
-        configOptions: opts.configOptions,
+        configOptions: initialOptions,
         meta: opts.meta,
         systemPrompt: instructions.systemPrompt,
         mcpServers,
@@ -419,9 +605,13 @@ export class SessionService {
       ...base,
       ...Object.fromEntries(Object.entries(origin).filter(([, v]) => v !== undefined)),
       ...(start.presetId ? { startPresetId: start.presetId } : {}),
+      ...(start.remoteControl !== undefined ? { startRemoteControl: start.remoteControl } : {}),
+      ...(start.configOptions?.length ? { startConfigOptions: start.configOptions } : {}),
+      ...(mcpSelection !== 'default' ? { startMcpServers: [...mcpSelection] } : {}),
       // #34: new sessions keep the title they were created with; the agent's title is not used.
       ...(start.title?.trim() ? { titleOverride: start.title.trim() } : {}),
       ...(start.temporary ? { temporary: start.temporary } : {}),
+      ...(start.delegate ? { delegate: start.delegate } : {}),
       ...(connection.launchVariant ? { launchVariant: connection.launchVariant } : {}),
       fixedTitle: true,
       archived: false,
@@ -439,15 +629,19 @@ export class SessionService {
         quota: connection.capabilities.quota,
         steering: connection.capabilities.steering,
         images: connection.capabilities.promptImage,
+        resume: connection.capabilities.resumeSession || connection.capabilities.loadSession,
+        sunbeamMcp,
       },
       agentInstructions: instructions.state,
+      mcpSetup,
       connected: true,
     });
     buffering.dispose();
     this.attach(connection, setup, early);
     // Agents without initial `configOptions` (RFD "Session options"): set them one by one, as the user would.
-    if (!connection.capabilities.sessionOptions && opts.configOptions.length)
-      await this.applyConfigOptions(node.id, opts.configOptions);
+    if (!connection.capabilities.sessionOptions && initialOptions.length)
+      await this.applyConfigOptions(node.id, initialOptions);
+    if (legacyMode.length) await this.applyConfigOptions(node.id, legacyMode);
     return node;
   }
 
@@ -459,20 +653,23 @@ export class SessionService {
     harnessId: string,
     roots: SessionRoots,
     connection: AcpConnection,
+    selection: McpSelection,
     sessionId?: string,
     caller: () => string | undefined = () => sessionId,
-  ): Promise<McpServerSpec[]> {
+    delegate = false,
+  ): Promise<{ servers: McpServerSpec[]; builtin: boolean; setup: McpSetupState }> {
     const subject = sessionId ? `Session ${sessionId}` : `New ${harnessId} session`;
     let resolved: ResolvedMcpServers = { servers: [], skipped: [] };
     try {
-      if (this.options.mcpServers) resolved = await this.options.mcpServers(harnessId, roots.cwd);
+      if (this.options.mcpServers)
+        resolved = await this.options.mcpServers(harnessId, roots.cwd, selection);
     } catch (err) {
       this.options.logger.warn(`${subject}: MCP servers not sent: ${errorMessage(err)}`);
     }
     const filtered = filterBySupport(resolved.servers, connection.capabilities.mcp);
     const sent = filtered.sent;
     const skipped = filtered.skipped;
-    const builtin = await this.options.builtinMcp?.(connection, roots, caller);
+    const builtin = await this.options.builtinMcp?.(connection, roots, { caller, delegate });
     if (builtin) {
       // Names must be unique in `mcpServers`: the built-in server takes its name.
       const clash = sent.findIndex((s) => s.name === builtin.name);
@@ -493,7 +690,15 @@ export class SessionService {
         `${subject}: MCP servers: ${sent.map((s) => `${s.name} (${s.transport})`).join(', ')}`,
       );
     if (all.length) this.options.onMcpServersSkipped?.(harnessId, all);
-    return sent;
+    const setup: McpSetupState = {
+      sent: sent.map((s) => ({
+        name: s.name,
+        transport: s.transport,
+        source: builtin && s === builtin ? 'builtin' : (resolved.sources?.[s.name] ?? 'settings'),
+      })),
+      skipped: all.map((s) => ({ name: s.name, reason: s.reason })),
+    };
+    return { servers: sent, builtin: builtin !== undefined, setup };
   }
 
   /**
@@ -516,9 +721,16 @@ export class SessionService {
     return { state: { status: 'unsupported', text } };
   }
 
-  private startOptionsFor(harnessId: string, presetId: string | undefined): StartOptions {
+  private startOptionsFor(
+    harnessId: string,
+    presetId: string | undefined,
+    remoteControl?: boolean,
+  ): StartOptions {
     return (
-      this.options.startOptions?.(harnessId, presetId) ?? { configOptions: [], startupCommands: [] }
+      this.options.startOptions?.(harnessId, presetId, remoteControl) ?? {
+        configOptions: [],
+        startupCommands: [],
+      }
     );
   }
 
@@ -537,7 +749,11 @@ export class SessionService {
       try {
         if (node.configOptions.some((o) => o.id === entry.configId))
           await this.setConfig(id, entry.configId, entry.value);
-        else if (entry.configId === 'mode' && node.modes && typeof entry.value === 'string')
+        else if (
+          (entry.configId === 'mode' || entry.configId === LEGACY_MODE_OPTION_ID) &&
+          node.modes &&
+          typeof entry.value === 'string'
+        )
           await this.setConfig(id, LEGACY_MODE_OPTION_ID, entry.value);
         else logger.info(`Session ${id}: start option "${entry.configId}" is not offered; skipped`);
       } catch (err) {
@@ -555,19 +771,35 @@ export class SessionService {
    */
   async runStartup(
     id: string,
-    options: { initialPrompt?: string | undefined; reconnect?: boolean } = {},
+    options: {
+      initialPrompt?: string | undefined;
+      reconnect?: boolean;
+      /** Checked before each command: false stops the startup (a delegate turn was cancelled, #29). */
+      shouldContinue?: (() => boolean) | undefined;
+    } = {},
   ): Promise<void> {
     const node = this.requireTopLevel(id, 'Starting');
     const { startupCommands } = this.startOptionsFor(
       node.record.harnessId,
       node.record.startPresetId,
+      storedRemoteControl(node.record),
     );
     const commands = options.reconnect
       ? startupCommands.filter((c) => c.rerunOnReconnect)
       : startupCommands;
     for (const command of commands) {
+      if (options.shouldContinue && !options.shouldContinue()) return;
+      if (this.startupStopped(id)) {
+        this.keepInitialPrompt(id, options.initialPrompt);
+        return;
+      }
       try {
-        await this.prompt(id, command.text);
+        const { stopReason } = await this.prompt(id, command.text);
+        // #303: Stop, Archive or Close during a startup command ends the startup.
+        if (stopReason === 'cancelled') {
+          this.keepInitialPrompt(id, options.initialPrompt);
+          return;
+        }
       } catch (err) {
         this.options.logger.warn(
           `Session ${id}: startup command ${command.text} failed: ${errorMessage(err)}`,
@@ -583,7 +815,25 @@ export class SessionService {
         ]);
       }
     }
-    if (options.initialPrompt) await this.prompt(id, options.initialPrompt);
+    if (!options.initialPrompt) return;
+    if (this.startupStopped(id)) {
+      this.keepInitialPrompt(id, options.initialPrompt);
+      return;
+    }
+    await this.prompt(id, options.initialPrompt);
+  }
+
+  /** #303: the session closed or is closing: the rest of its startup is not sent. */
+  private startupStopped(id: string): boolean {
+    return !this.options.store.getSession(id)?.connected || this.isStopping(id);
+  }
+
+  /** #303: an initial prompt the startup did not send goes back to the composer instead of being lost. */
+  private keepInitialPrompt(id: string, text: string | undefined): void {
+    const { store } = this.options;
+    if (!text || !store.getSession(id)) return;
+    store.enqueuePrompt(id, text, []);
+    store.restoreQueue(id);
   }
 
   /** Starts feeding updates of `setup.sessionId` (and its subagents) from `connection` into the store. */
@@ -717,11 +967,24 @@ export class SessionService {
         };
         records.upsert(record);
       }
+      // A delegate's turn still running in the window that closed is interrupted (#29). Delegates are taken up again
+      // only by their caller (`continue`), never by a window load or Open Chat.
+      const delegate = delegateOf(record);
+      if (delegate?.turn?.state === 'running') {
+        record = {
+          ...record,
+          delegate: {
+            ...delegate,
+            turn: { ...delegate.turn, state: 'interrupted', finishedAt: this.now().toISOString() },
+          },
+        };
+        records.upsert(record);
+      }
       store.addSession(record, { connected: false });
       // #152: a session whose resume failed before shows why and waits for a manual Reconnect.
       const failed = reconnectFailureOf(record);
       if (failed) store.setIssue(record.id, { kind: 'failed', message: failed.message });
-      else if (!temporary) this.restored.add(record.id);
+      else if (!temporary && !delegate) this.restored.add(record.id);
     }
     await Promise.all(
       store.topLevel().map(async (s) => {
@@ -747,6 +1010,7 @@ export class SessionService {
           !s.connected &&
           !s.record.archived &&
           !s.record.temporary &&
+          !s.record.delegate &&
           s.issue?.kind !== 'missingFolder' &&
           !(options.auto && reconnectFailureOf(s.record)),
       );
@@ -758,31 +1022,67 @@ export class SessionService {
    * with history replay) or else `session/load` (history replay). An agent with neither marks the session
    * "cannot reconnect" and its cached transcript stays read-only. Concurrent calls share one attempt.
    */
-  reconnect(id: string): Promise<ReconnectOutcome> {
+  reconnect(id: string, options: { deferStartup?: boolean } = {}): Promise<ReconnectOutcome> {
+    // #29: a delegate runs the reconnect startup commands itself, awaited before its prompt.
+    if (options.deferStartup) this.deferredStartup.add(id);
     const running = this.reconnects.get(id);
-    if (running) return running;
+    if (running) {
+      // #302 review: a Reconnect asked for while the session is archived is on purpose. If it joins an attempt that
+      // archiving abandoned, it reconnects again afterwards.
+      const archived = this.options.store.getSession(id)?.record.archived === true;
+      return archived ? this.afterAttempt(id, running, true, options) : running;
+    }
     this.restored.delete(id);
     const node = this.options.store.getSession(id);
     // One turn each (#134): a temporary session is never resumed. Return before it is marked reconnecting, which
     // nothing would clear.
     if (node?.record.temporary && !node.connected) return Promise.resolve('cannotReconnect');
-    // Shown as reconnecting while it waits for a launch slot too.
+    this.attempts.set(id, { archived: node?.record.archived === true, abandoned: false });
+    // Shown as reconnecting while it waits for the registry or a launch slot too.
     if (node && !node.connected) this.options.store.setIssue(id, { kind: 'reconnecting' });
-    const attempt = this.limiter
-      .run(() =>
-        this.doReconnect(id).catch((err: unknown): ReconnectOutcome => {
-          this.options.logger.warn(`Reconnecting ${id} failed: ${errorMessage(err)}`);
-          this.options.store.setIssue(id, { kind: 'failed', message: errorMessage(err) });
-          return 'failed';
-        }),
-      )
+    const attempt = (async (): Promise<ReconnectOutcome> => {
+      if (node && !node.connected && this.options.connections.ensureHarnessReady) {
+        await this.options.connections.ensureHarnessReady(
+          node.record.harnessId,
+          launchVariantOf(node.record),
+        );
+      }
+      return this.limiter.run(() => this.doReconnect(id));
+    })()
+      .catch((err: unknown): ReconnectOutcome => {
+        if (this.archivedDuringReconnect(id)) return this.abandonArchived(id);
+        this.options.logger.warn(`Reconnecting ${id} failed: ${errorMessage(err)}`);
+        this.options.store.setIssue(id, { kind: 'failed', message: errorMessage(err) });
+        return 'failed';
+      })
       .finally(() => {
         this.reconnects.delete(id);
+        this.attempts.delete(id);
+        this.deferredStartup.delete(id);
         this.reconnectEmitter.fire();
       });
-    this.reconnects.set(id, attempt);
+    // Callers share one promise, which also covers reconnecting again after an abandoned attempt (`afterAttempt`).
+    const shared = this.afterAttempt(id, attempt, false, options);
+    this.reconnects.set(id, shared);
     this.reconnectEmitter.fire();
-    return attempt;
+    return shared;
+  }
+
+  /**
+   * #302 review: after a reconnect that archiving abandoned, reconnects again when the session is no longer
+   * archived (archived, then unarchived while it reconnected) or when the caller asked on purpose (`onPurpose`).
+   */
+  private async afterAttempt(
+    id: string,
+    attempt: Promise<ReconnectOutcome>,
+    onPurpose: boolean,
+    options: { deferStartup?: boolean },
+  ): Promise<ReconnectOutcome> {
+    const outcome = await attempt;
+    if (outcome !== 'archived') return outcome;
+    const node = this.options.store.getSession(id);
+    if (!node || node.connected || (node.record.archived && !onPurpose)) return outcome;
+    return this.reconnect(id, options);
   }
 
   /**
@@ -800,6 +1100,8 @@ export class SessionService {
     const { store, logger, transcripts } = this.options;
     const node = this.requireTopLevel(id, 'Reconnecting');
     if (node.connected) return 'alreadyConnected';
+    // #302: archived while it waited for the registry or a launch slot: nothing is launched.
+    if (this.archivedDuringReconnect(id)) return this.abandonArchived(id);
     const { harnessId, cwd, additionalDirectories } = node.record;
     if (!(await this.directoryExists(cwd))) {
       store.setIssue(id, { kind: 'missingFolder', path: cwd });
@@ -813,13 +1115,23 @@ export class SessionService {
         cwd,
         id,
         recordedVariant ?? (legacyRetry ? 'registry' : undefined),
+        // #182: `reconnect()` already awaited `ensureHarnessReady` outside the limiter for the initial variant;
+        // skipping a second wait avoids doubling the 5 s cold-start bound or holding a slot. `legacyRetry`
+        // switches to `'registry'`, so it still waits if needed.
+        legacyRetry ? undefined : { skipReadyWait: true },
       );
     } catch (err) {
+      if (this.archivedDuringReconnect(id)) return this.abandonArchived(id);
       logger.warn(`Reconnecting ${id} failed: ${errorMessage(err)}`);
       // #150: the registry binary cannot start either; the local CLI's refusal is the answer.
       if (legacyRetry) return this.rememberRefusal(id, legacyRetry.error);
       store.setIssue(id, { kind: 'failed', message: errorMessage(err) });
       return 'failed';
+    }
+    // #302: archived while the agent started: it stops again before anything is resumed.
+    if (this.archivedDuringReconnect(id)) {
+      await connection.shutdown();
+      return this.abandonArchived(id);
     }
     // #152: nothing to resume yet (codex-acp: "no rollout found"); start a new session in its place.
     if (node.record.neverPrompted) return this.startFresh(node.record, connection);
@@ -832,16 +1144,34 @@ export class SessionService {
     }
     const roots = { cwd, additionalDirectories };
     // `_meta` again: the agent starts a new process for the session (Claude Code reads its options then).
-    const { meta } = this.startOptionsFor(harnessId, node.record.startPresetId);
+    const { meta } = this.startOptionsFor(
+      harnessId,
+      node.record.startPresetId,
+      storedRemoteControl(node.record),
+    );
     // ACP: send the same system prompt again on load/resume (Claude Agent keeps the one recorded with the
     // conversation until the next compaction).
     const instructions = this.agentInstructionsFor(harnessId, connection, id);
-    const mcpServers = await this.mcpServersFor(harnessId, roots, connection, id);
+    const {
+      servers: mcpServers,
+      builtin: sunbeamMcp,
+      setup: mcpSetup,
+    } = await this.mcpServersFor(
+      harnessId,
+      roots,
+      connection,
+      recordStartMcpServers(node.record),
+      id,
+      () => id,
+      delegateOf(node.record) !== undefined,
+    );
     const extras = { meta, systemPrompt: instructions.systemPrompt, mcpServers };
     // v1 resume never replays; v2 resume replays from the start; load always replays.
     let replay = method === 'load' || connection.protocolVersion === 2;
     store.beginReconnect(id, replay ? 'replay' : 'keep');
     this.listen(connection, id);
+    // #302 review: archiving stops an agent that does not answer the load or resume.
+    this.setLoading(id, connection);
     try {
       let setup: SessionSetupResult;
       if (method === 'load') setup = await connection.loadSession(id, roots, extras);
@@ -858,11 +1188,20 @@ export class SessionService {
           setup = await connection.resumeSession(id, roots, { ...extras, replay: false });
         }
       }
+      this.setLoading(id, undefined);
       if (replay) store.endReplay(id, true);
       const current = store.getSession(id);
       if (!current) {
         await connection.shutdown();
         return 'failed';
+      }
+      // #302: archived during the load or resume: the agent stops again and the replayed history stays readable.
+      if (this.archivedDuringReconnect(id)) {
+        this.detach(id);
+        await connection.shutdown();
+        this.scheduleCache(id);
+        store.setConnected(id, false);
+        return this.abandonArchived(id);
       }
       store.addSession(current.record, {
         protocolVersion: connection.protocolVersion,
@@ -873,8 +1212,11 @@ export class SessionService {
           quota: connection.capabilities.quota,
           steering: connection.capabilities.steering,
           images: connection.capabilities.promptImage,
+          resume: connection.capabilities.resumeSession || connection.capabilities.loadSession,
+          sunbeamMcp,
         },
         agentInstructions: instructions.state,
+        mcpSetup,
         connected: true,
       });
       store.setConnected(id, true);
@@ -885,19 +1227,26 @@ export class SessionService {
       this.applySetup({ ...setup, sessionId: id });
       store.addDivider(id, replay ? 'History replayed by the agent — reconnected' : 'Reconnected');
       this.scheduleCache(id);
-      // State that ended with the old process (e.g. Remote Control): not awaited, a turn may take long.
-      this.runStartup(id, { reconnect: true }).catch((err: unknown) => {
-        logger.warn(`Session ${id}: startup commands after reconnect failed: ${errorMessage(err)}`);
-      });
+      // State that ended with the old process (e.g. Remote Control): not awaited, a turn may take long. A caller
+      // that asked to defer them (a delegate, #29) runs and awaits them itself.
+      if (!this.deferredStartup.has(id))
+        this.runStartup(id, { reconnect: true }).catch((err: unknown) => {
+          logger.warn(
+            `Session ${id}: startup commands after reconnect failed: ${errorMessage(err)}`,
+          );
+        });
       return method === 'load' ? 'loaded' : 'resumed';
     } catch (err) {
-      logger.warn(`Reconnecting ${id} (${method}) failed: ${errorMessage(err)}`);
+      this.setLoading(id, undefined);
       this.detach(id);
       await connection.shutdown();
       store.endReplay(id, false);
       transcripts?.cancel(id);
       if (replay) await this.rehydrate(id);
       store.setConnected(id, false);
+      // #302 review: archived meanwhile (also the load or resume failing because archiving stopped the agent).
+      if (this.archivedDuringReconnect(id)) return this.abandonArchived(id);
+      logger.warn(`Reconnecting ${id} (${method}) failed: ${errorMessage(err)}`);
       const refused = errorCode(err) !== undefined;
       // #150: an older record the local CLI refused may belong to the registry binary; try it once.
       if (refused && !recordedVariant && !legacyRetry && connection.launchVariant === 'local') {
@@ -910,6 +1259,42 @@ export class SessionService {
       store.setIssue(id, { kind: 'failed', message: errorMessage(err) });
       return 'failed';
     }
+  }
+
+  /** #302: archiving a reconnecting session abandons its reconnect; an agent still loading it is shut down. */
+  private noteArchive(id: string, archived: boolean): void {
+    const attempt = this.attempts.get(id);
+    if (!attempt) return;
+    if (archived && !attempt.archived && !attempt.abandoned) {
+      attempt.abandoned = true;
+      // A load or resume may never be answered (#302 review): it fails once its agent is gone.
+      void attempt.loading?.shutdown();
+    }
+    attempt.archived = archived;
+  }
+
+  /** #302: the agent loading or resuming session `id` (`undefined` once it answered). */
+  private setLoading(id: string, connection: AcpConnection | undefined): void {
+    const attempt = this.attempts.get(id);
+    if (!attempt) return;
+    attempt.loading = connection;
+    if (connection && attempt.abandoned) void connection.shutdown();
+  }
+
+  /** #302: the session was archived after its reconnect began, so the reconnect is abandoned. */
+  private archivedDuringReconnect(id: string): boolean {
+    const record = this.options.store.getSession(id)?.record;
+    if (record) this.noteArchive(id, record.archived);
+    return this.attempts.get(id)?.abandoned === true;
+  }
+
+  /** #302: ends an abandoned reconnect: no "Reconnecting…" left, the chat shows the session as archived. */
+  private abandonArchived(id: string): ReconnectOutcome {
+    this.options.logger.info(
+      `Session ${id} was archived while it reconnected; reconnect abandoned`,
+    );
+    this.options.store.setIssue(id, undefined);
+    return 'archived';
   }
 
   /** #152: shows the agent's refusal and keeps it, so automatic reconnects stop retrying the session. */
@@ -946,28 +1331,62 @@ export class SessionService {
           createdBranch: old.createdBranch,
           worktreeRepo: old.worktreeRepo,
         },
-        { presetId: old.startPresetId, title: old.titleOverride },
+        // A delegate (#29) stays one, under the same caller.
+        {
+          presetId: old.startPresetId,
+          remoteControl: storedRemoteControl(old),
+          title: old.titleOverride,
+          delegate: delegateOf(old),
+          configOptions: recordStartConfig(old),
+          // #159: the session's own choice; Default stays Default even when the preset is Custom now.
+          mcpServers: recordStartMcpServers(old),
+        },
       );
     } catch (err) {
+      if (this.archivedDuringReconnect(old.id)) return this.abandonArchived(old.id);
       logger.warn(`Starting a new session in place of ${old.id} failed: ${errorMessage(err)}`);
       store.setIssue(old.id, { kind: 'failed', message: errorMessage(err) });
       return 'failed';
     }
+    // The record as it is now: it may have been archived, renamed or regrouped while the session was created
+    // (#236 review: archiving a reconnecting delegate must not be lost).
+    const latest = store.getSession(old.id)?.record ?? old;
+    // #302: archived after the reconnect began: the new session takes its place, archived and closed.
+    const abandon = this.archivedDuringReconnect(old.id);
+    const delegate = delegateOf(latest);
     store.updateRecord(fresh.id, {
-      group: old.group,
-      archived: old.archived,
-      fixedTitle: old.fixedTitle,
-      ...(old.title !== undefined ? { title: old.title } : {}),
+      group: latest.group,
+      archived: latest.archived,
+      fixedTitle: latest.fixedTitle,
+      ...(latest.titleOverride !== old.titleOverride
+        ? { titleOverride: latest.titleOverride }
+        : {}),
+      ...(latest.title !== undefined ? { title: latest.title } : {}),
+      ...(delegate ? { delegate } : {}),
     });
+    // Its delegates (#29) follow it: a caller that is gone takes its delegates with it.
+    for (const s of store.topLevel()) {
+      const info = delegateOf(s.record);
+      if (info?.callerId === old.id)
+        store.updateRecord(s.id, { delegate: { ...info, callerId: fresh.id } });
+    }
+    // Closed before anything else, so no tab shows it connected and a failing cache removal can't leave it running.
+    if (abandon && store.getSession(fresh.id)?.connected) {
+      logger.info(`Session ${fresh.id} was archived while it started; closing it`);
+      await this.close(fresh.id);
+    }
     store.removeSession(old.id);
     records.remove(old.id);
     await transcripts?.remove(old.id);
     logger.info(`Session ${old.id} never ran a prompt; started ${fresh.id} in its place`);
     store.addDivider(fresh.id, 'New session — the previous one never ran a prompt');
     this.replaceEmitter.fire({ oldId: old.id, newId: fresh.id });
-    this.runStartup(fresh.id).catch((err: unknown) => {
-      logger.warn(`Session ${fresh.id}: startup commands failed: ${errorMessage(err)}`);
-    });
+    if (abandon) return 'startedFresh';
+    // A delegate's runner sends them before its caller's prompt (#29).
+    if (!delegateOf(old))
+      this.runStartup(fresh.id).catch((err: unknown) => {
+        logger.warn(`Session ${fresh.id}: startup commands failed: ${errorMessage(err)}`);
+      });
     return 'startedFresh';
   }
 
@@ -1047,22 +1466,38 @@ export class SessionService {
     return node;
   }
 
-  /** Sends a prompt (attachments: see `promptContent`). */
+  /**
+   * Sends a prompt (attachments: see `promptContent`). `userInput`: the user sent it (typed, queued), so a `/clear`
+   * the agent refuses starts a session in this one's place (#178); startup commands and initial prompts never do.
+   * `title`: a generated prompt's name (#231). `turn` (#248): started with the turn, ended when it ends.
+   */
   async prompt(
     id: string,
     text: string,
     attachments: PromptAttachment[] = [],
+    options: {
+      userInput?: boolean;
+      title?: string | undefined;
+      turn?: TurnScope | undefined;
+    } = {},
   ): Promise<PromptResult> {
     const node = this.requireTopLevel(id, 'Prompting');
     const connection = this.connectionFor(id);
+    if (this.stopped.has(connection)) throw new Error(`Session ${id} is closing`);
     const { store } = this.options;
-    if (node.record.neverPrompted) store.updateRecord(id, { neverPrompted: undefined });
-    const { body, blocks, input, skippedImages } = promptContent(
-      connection.capabilities,
-      text,
-      attachments,
-    );
+    // #178: a `/clear` the agent would refuse starts a session in this one's place instead.
+    const replacement = options.userInput
+      ? this.newConversationFor(node, text, attachments)
+      : undefined;
+    if (replacement && agentRefusesNewConversation(node, replacement.name)) {
+      await this.whileReplacing(id, () => replacement.start('intercepted'));
+      return { stopReason: 'end_turn' };
+    }
+    const content = promptContent(connection.capabilities, text, attachments);
+    const { body, blocks, input, skippedImages } = content;
     store.apply(id, skippedImagesNotice(skippedImages));
+    if (nothingToSend(content)) return { stopReason: 'cancelled' };
+    if (node.record.neverPrompted) store.updateRecord(id, { neverPrompted: undefined });
     // `/clear` starts a new conversation: Modified Files and the plan start over too (#41, #43).
     if (isClearCommand(text)) store.startNewConversation(id);
     store.setPromptInFlight(id, true);
@@ -1075,45 +1510,202 @@ export class SessionService {
           messageId: `local-${this.runId}-${++this.promptSeq}`,
           text: body,
           ...(blocks.length ? { attachments: blocks } : {}),
+          ...(options.title ? { title: options.title } : {}),
         },
       ]);
-    }
+    } else store.expectTitle(id, options.title, body);
+    options.turn?.start(id);
     try {
       const result = await connection.prompt(id, attachments.length ? input : text);
+      // v2: the message ID arrives with the turn's end; name it in case its text did not match (#231).
+      if (connection.protocolVersion !== 1 && options.title && result.messageId)
+        store.nameMessage(id, result.messageId, options.title);
       // v2 turn ends arrive as idle state_updates; v1 ends with the prompt response.
       if (connection.protocolVersion === 1) store.recordTurnEnd(id, result.stopReason);
       return result;
     } catch (err) {
+      if (replacement && isNewConversationRefusal(err)) {
+        // Another agent with the same refusal: offer a new session instead of an error (#178).
+        this.options.logger.info(`Session ${id}: the agent refused ${text.trim()}`);
+        void replacement.start('refused').catch((e: unknown) => {
+          this.options.logger.error(`Starting a new session failed: ${errorMessage(e)}`);
+        });
+        return { stopReason: 'refusal' };
+      }
+      // #303: the user stopped the session (Archive, Close…); `close` ends the turn as cancelled.
+      if (this.stopped.has(connection)) return { stopReason: 'cancelled' };
       // A crash: the request can fail before the exit is reported. Never invent a turn end for it.
       await connection.settle();
       if (connection.protocolVersion === 1 && connection.isConnected)
         store.recordTurnEnd(id, 'error', errorMessage(err));
       throw err;
     } finally {
+      options.turn?.end();
       store.setPromptInFlight(id, false);
+      if (connection.protocolVersion !== 1) store.expectTitle(id, undefined);
     }
+  }
+
+  /**
+   * #178: gives session `toId` the settings `from` had (model, mode, …): every select or boolean option and the
+   * legacy mode that differ. Options the new session lacks and refused values are logged and skipped.
+   */
+  async copySettings(from: SessionLive, toId: string): Promise<void> {
+    const to = this.requireTopLevel(toId, 'Copying settings');
+    const entries: StartOptions['configOptions'] = [];
+    for (const option of from.configOptions) {
+      const value = option.currentValue;
+      if (option.type !== 'select' && option.type !== 'boolean') continue;
+      if (typeof value !== 'string' && typeof value !== 'boolean') continue;
+      const current = to.configOptions.find((o) => o.id === option.id)?.currentValue;
+      if (current !== value) entries.push({ configId: option.id, value });
+    }
+    await this.applyConfigOptions(toId, entries);
+    const mode = from.modes?.current;
+    const target = this.options.store.getSession(toId);
+    if (mode && target?.modes && target.modes.current !== mode) {
+      try {
+        await this.setConfig(toId, LEGACY_MODE_OPTION_ID, mode);
+      } catch (err) {
+        this.options.logger.warn(`Session ${toId}: mode "${mode}" refused: ${errorMessage(err)}`);
+      }
+    }
+  }
+
+  /**
+   * #178: runs `replace` (a new session taking `id`'s place) while `id` counts as busy, so typed and queued prompts
+   * wait instead of reaching a session that is about to close. A second replacement of the same session is ignored.
+   * Afterwards the queue drains again: into nothing when the session was replaced, normally when it was not.
+   */
+  async whileReplacing(id: string, replace: () => Promise<void>): Promise<void> {
+    const { store } = this.options;
+    const node = store.getSession(id);
+    if (!node) return;
+    if (node.replacing) {
+      this.options.logger.info(`Session ${id}: a new session is already starting in its place`);
+      return;
+    }
+    store.setReplacing(id, true);
+    try {
+      await replace();
+    } finally {
+      this.handOffs.delete(id);
+      store.setReplacing(id, false);
+      this.drainQueue(id);
+    }
+  }
+
+  /**
+   * #180: from now on `newId` takes the input sent to `oldId` (typed, queued, steered, or from a prompt editor still
+   * open on it): the old queue moves over now (see `takeQueuedPrompts`), and later submissions follow until the
+   * replacement ends. The moved prompts wait (`newId` counts as busy) until `releaseHandOff`, so the replacement's
+   * startup (its first prompt) goes first. Call it inside `whileReplacing(oldId, …)`.
+   */
+  handOff(oldId: string, newId: string): void {
+    this.requireTopLevel(newId, 'Replacing');
+    const moved = this.takeQueuedPrompts(oldId);
+    this.held.add(newId);
+    this.handOffs.set(oldId, newId);
+    this.enqueuePrompts(newId, moved);
+  }
+
+  /** #180: the replacement's startup is over: the prompts handed to it drain now. */
+  releaseHandOff(newId: string): void {
+    if (!this.held.delete(newId)) return;
+    this.drainQueue(newId);
+  }
+
+  /**
+   * #178: takes all prompts queued for `id`, oldest first, to send them to the session replacing it. `/clear`,
+   * `/reset` and `/new` are dropped: the replacement already is the new conversation.
+   */
+  takeQueuedPrompts(id: string): QueuedPrompt[] {
+    this.requireTopLevel(id, 'Editing the queue');
+    const taken: QueuedPrompt[] = [];
+    for (
+      let next = this.options.store.takeQueuedPrompt(id);
+      next;
+      next = this.options.store.takeQueuedPrompt(id)
+    ) {
+      if (!next.attachments.length && newConversationCommand(next.text)) {
+        this.options.logger.info(
+          `Session ${id}: queued ${next.text.trim()} dropped by the replacement`,
+        );
+        continue;
+      }
+      taken.push(next);
+    }
+    return taken;
+  }
+
+  /** #178: queues `prompts` for `id` in order; they are sent as its turns end. */
+  enqueuePrompts(id: string, prompts: readonly QueuedPrompt[]): void {
+    this.requireTopLevel(id, 'Editing the queue');
+    for (const p of prompts)
+      this.options.store.enqueuePrompt(id, p.text, p.attachments, p.title, p.turn);
+  }
+
+  /** Whether `text` is a `/clear` that would start a session in `node`'s place (#178). */
+  private replacesSession(
+    node: SessionLive,
+    text: string,
+    attachments: readonly PromptAttachment[],
+  ): boolean {
+    const replacement = this.newConversationFor(node, text, attachments);
+    return !!replacement && agentRefusesNewConversation(node, replacement.name);
+  }
+
+  /**
+   * The replacement for a `/clear`, `/reset` or `/new` prompt (#178), when the host can start one: user sessions
+   * only (not temporary or delegate ones) and without attachments (with them, the command is not the message's
+   * last text block, so the agent does not read it as a command).
+   */
+  private newConversationFor(
+    node: SessionLive,
+    text: string,
+    attachments: readonly PromptAttachment[],
+  ): { name: string; start: (how: 'intercepted' | 'refused') => Promise<void> } | undefined {
+    const hook = this.options.newConversation;
+    if (!hook || attachments.length || node.record.temporary || node.record.delegate)
+      return undefined;
+    const command = newConversationCommand(text);
+    if (!command) return undefined;
+    return { name: command.name, start: (how) => hook(node.id, command.rest, how) };
   }
 
   /**
    * Sends input into the running turn without cancelling it (#84): `_session/steering` on v1, an immediate
    * `session/prompt` on v2. Falls back to `submit` (send now, or queue) when no turn is running, the agent cannot
    * steer, or the agent finds no turn to steer (`promptRequired`). A settings command is applied at once, as by
-   * `submit`. When steering fails, the prompt is queued instead, with a notice.
+   * `submit`. When steering fails, the prompt is queued instead, with a notice. `title`: as for `submit` (#231).
    */
-  async steer(id: string, text: string, attachments: PromptAttachment[] = []): Promise<void> {
+  async steer(
+    sentTo: string,
+    text: string,
+    attachments: PromptAttachment[] = [],
+    { title }: { title?: string | undefined } = {},
+  ): Promise<void> {
+    const id = this.target(sentTo);
     const node = this.requireTopLevel(id, 'Steering');
-    if (!this.isBusy(node) || !node.capabilities?.steering) {
-      await this.submit(id, text, attachments);
+    // #178: the agent refuses a steered `/clear` too: it waits for the turn's end and then replaces the session.
+    if (
+      !this.isBusy(node) ||
+      this.isStopping(id) ||
+      !node.capabilities?.steering ||
+      this.replacesSession(node, text, attachments)
+    ) {
+      await this.submit(id, text, attachments, { title });
       return;
     }
     if (!attachments.length && (await this.applySettingsCommand(id, text))) return;
     const connection = this.connectionFor(id);
     const { store, logger } = this.options;
-    const { body, blocks, input, skippedImages } = promptContent(
-      connection.capabilities,
-      text,
-      attachments,
-    );
+    const content = promptContent(connection.capabilities, text, attachments);
+    const { body, blocks, input, skippedImages } = content;
+    if (nothingToSend(content)) {
+      store.apply(id, skippedImagesNotice(skippedImages));
+      return;
+    }
     // v1 agents do not echo steered input, and may answer it before the steer response: show it first.
     const localId =
       connection.protocolVersion === 1 ? `local-${this.runId}-${++this.promptSeq}` : undefined;
@@ -1126,6 +1718,7 @@ export class SessionService {
           text: body,
           ...(blocks.length ? { attachments: blocks } : {}),
           steered: true,
+          ...(title ? { title } : {}),
         },
       ]);
     let outcome: SteerOutcome;
@@ -1142,19 +1735,23 @@ export class SessionService {
           description: errorMessage(err),
         },
       ]);
-      store.enqueuePrompt(id, text, attachments);
+      store.enqueuePrompt(id, text, attachments, title);
       return;
     }
     if (outcome.outcome === 'promptRequired') {
       // The turn ended before the steer arrived: send it as a normal prompt (or queue it behind one).
       if (localId) store.removeMessage(id, localId);
-      await this.submit(id, text, attachments);
+      await this.submit(id, text, attachments, { title });
       return;
     }
     // Only now was the input sent; a queued or resubmitted prompt gets the notice when `prompt` sends it.
     store.apply(id, skippedImagesNotice(skippedImages));
-    // v2 reports the steered input as a `user_message`: tag it by its ID.
-    if (!localId && outcome.messageId) store.markSteered(id, outcome.messageId);
+    // v2 reports the steered input as a `user_message`: tag and name it by its ID (#84, #231), whether it
+    // arrived before the response or comes after it.
+    if (!localId && outcome.messageId) {
+      store.markSteered(id, outcome.messageId);
+      if (title) store.nameMessage(id, outcome.messageId, title);
+    }
   }
 
   /** `session/cancel`: top-level sessions, and subagents that advertise `capabilities.cancel`. */
@@ -1165,6 +1762,7 @@ export class SessionService {
     if (node.kind === 'session') this.options.store.restoreQueue(id);
     if (node.kind === 'subagent' && !node.canCancel)
       throw new Error(`Subagent ${id} cannot be cancelled`);
+    if (node.kind === 'session') this.stopEmitter.fire(id);
     await this.connectionFor(id).cancel(id);
   }
 
@@ -1208,13 +1806,20 @@ export class SessionService {
    * rename) and the old one is archived (closed first if it is connected). `worktreeMoved`: the new
    * session works in the old one's extension-created worktree and now owns it.
    */
-  async replaceSession(oldId: string, newId: string, worktreeMoved: boolean): Promise<void> {
+  async replaceSession(
+    oldId: string,
+    newId: string,
+    worktreeMoved: boolean,
+    /** #178: announce it on `onDidReplaceSession` (its chat tab, place and selection follow the new one). */
+    announce = false,
+  ): Promise<void> {
     const old = this.requireTopLevel(oldId, 'Replacing');
     this.requireTopLevel(newId, 'Replacing');
     const { forNew, forOld } = replacementPatches(old.record, worktreeMoved);
     if (old.connected) await this.close(oldId);
     this.options.store.updateRecord(newId, forNew);
     this.options.store.updateRecord(oldId, forOld);
+    if (announce) this.replaceEmitter.fire({ oldId, newId });
   }
 
   /** Forgets the worktree a session created, after cleanup removed it. */
@@ -1235,10 +1840,59 @@ export class SessionService {
   /** `session/close` (when supported) and stop the agent process. The record stays (persisted). */
   async close(id: string): Promise<void> {
     const node = this.requireTopLevel(id, 'Closing');
+    const { store } = this.options;
     const connection = this.connections.get(id);
-    await connection?.shutdown();
-    this.options.store.setConnected(id, false);
-    this.options.records.upsert(node.record);
+    this.stopEmitter.fire(id);
+    // #303: the turns this stop interrupts. None when the agent is gone already (a crash keeps its last state).
+    let interrupted: Set<string> | undefined;
+    if (connection) {
+      if (connection.isConnected) interrupted = store.openTurns(id);
+      this.stopped.add(connection);
+      await this.cancelBeforeStop(id, connection);
+      await connection.shutdown();
+    }
+    // Forgotten while its process stopped (a delegate whose caller was deleted): nothing to keep.
+    if (!store.getSession(id)) return;
+    // #303: they end as cancelled, with no tool call left in progress.
+    if (interrupted?.size) store.endStoppedTurns(interrupted);
+    store.setConnected(id, false);
+    this.options.records.upsert(store.getSession(id)?.record ?? node.record);
+  }
+
+  /**
+   * #303: before a running session closes, `session/cancel` and up to STOP_TURN_WAIT_MS for the agent to end the
+   * turn, so its own `cancelled` end and last tool-call updates reach the transcript. Queued prompts go back to the
+   * composer first: the turn's end must not send them. A failed cancel is only logged; the close goes on.
+   */
+  private async cancelBeforeStop(id: string, connection: AcpConnection): Promise<void> {
+    const { store, logger } = this.options;
+    const node = store.getSession(id);
+    if (!node || !connection.isConnected || !turnActive(node)) return;
+    store.restoreQueue(id);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let sub: Disposable | undefined;
+    const ended = new Promise<void>((resolve) => {
+      sub = store.onDidChangeSession((e) => {
+        const s = e.sessionId === id ? store.getSession(id) : undefined;
+        if (s && !turnActive(s)) resolve();
+      });
+    });
+    // The time limit covers sending the cancel too: an agent that stops reading its input must not hold the close.
+    const cancelled = connection.cancel(id).then(
+      () => ended,
+      (err: unknown) => {
+        logger.warn(`Session ${id}: session/cancel before closing failed: ${errorMessage(err)}`);
+      },
+    );
+    const timedOut = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, STOP_TURN_WAIT_MS);
+    });
+    try {
+      await Promise.race([cancelled, timedOut]);
+    } finally {
+      clearTimeout(timer);
+      sub?.dispose();
+    }
   }
 
   /**
@@ -1250,7 +1904,15 @@ export class SessionService {
     if (!node.capabilities?.delete)
       throw new Error('This agent does not support deleting sessions');
     const connection = this.connectionFor(id);
-    await connection.deleteSession(id);
+    this.stopped.add(connection);
+    try {
+      await connection.deleteSession(id);
+    } catch (err) {
+      // #303: refused: the session goes on, and prompts typed meanwhile are sent.
+      this.stopped.delete(connection);
+      this.drainQueue(id);
+      throw err;
+    }
     await connection.shutdown();
     this.detach(id);
     this.options.store.removeSession(id);
@@ -1285,7 +1947,11 @@ export class SessionService {
    */
   async forget(id: string): Promise<void> {
     this.requireTopLevel(id, 'Forgetting');
-    await this.connections.get(id)?.shutdown();
+    const connection = this.connections.get(id);
+    if (connection) {
+      this.stopped.add(connection);
+      await connection.shutdown();
+    }
     this.detach(id);
     this.options.store.removeSession(id);
     this.options.records.remove(id);
@@ -1301,6 +1967,7 @@ export class SessionService {
     for (const id of [...this.subscriptions.keys()]) this.detach(id);
     this.reconnectEmitter.dispose();
     this.replaceEmitter.dispose();
+    this.stopEmitter.dispose();
     await this.options.records.flush();
     await this.options.transcripts?.flush();
   }

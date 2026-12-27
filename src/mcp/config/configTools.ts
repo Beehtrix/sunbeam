@@ -14,13 +14,19 @@
  */
 import { type McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
+import {
+  idIndexes,
+  isRecord,
+  PRESET_ID as ID,
+  serializedSettingsWrite as serialized,
+} from '../../harness/presetSettings';
 import { parseStartPresets, type StartPreset } from '../../harness/startOptions';
 import { parseMcpServers, type McpServerEntry } from '../mcpServers';
 import { json, toolError } from '../toolResults';
 import {
   argsProblems,
   mapProblems,
-  presetJsonProblems,
+  presetSecrets,
   shownArgs,
   shownValue,
   textProblems,
@@ -33,14 +39,7 @@ const REMOVE = { readOnlyHint: false, destructiveHint: true, openWorldHint: fals
 
 /** The built-in server's own name: a configured server with it is never sent (#66). */
 const RESERVED_SERVER = 'sunbeam';
-/** Ids agents may give new harnesses and presets. */
-const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-
 type Raw = Record<string, unknown>;
-
-function isRecord(v: unknown): v is Raw {
-  return !!v && typeof v === 'object' && !Array.isArray(v);
-}
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -54,17 +53,6 @@ const changedMeanwhile = (what: string) =>
 
 const scopeLabel = (scope: SettingsScope) =>
   scope === 'user' ? 'User settings' : 'Workspace settings';
-
-/**
- * Settings writes from every session run one at a time (module-wide: each request builds its own server), so a
- * re-read and its write are never interleaved with another's.
- */
-let writes: Promise<unknown> = Promise.resolve();
-function serialized<T>(fn: () => Promise<T>): Promise<T> {
-  const run = writes.then(fn, fn);
-  writes = run.catch(() => undefined);
-  return run;
-}
 
 /** Values joined as the user would type them, quoted where needed. */
 const quoted = (values: readonly string[]) =>
@@ -98,10 +86,13 @@ function describeServer(e: McpServerEntry): string[] {
 }
 
 /** What `list_mcp_servers` shows for an entry: names only for env and headers, secret text redacted. */
+/** `inDefaultSet` is left out for harness servers: they apply to every session of their harness. */
 function serverSummary(e: McpServerEntry) {
+  const inDefaultSet = e.source === 'harness' ? {} : { inDefaultSet: e.inDefault };
   return e.transport === 'stdio'
     ? {
         name: e.name,
+        ...inDefaultSet,
         type: e.transport,
         command: shownArgs([e.command])[0],
         args: shownArgs([e.command, ...e.args]).slice(1),
@@ -109,6 +100,7 @@ function serverSummary(e: McpServerEntry) {
       }
     : {
         name: e.name,
+        ...inDefaultSet,
         type: e.transport,
         url: shownValue('url', e.url),
         headerNames: Object.keys(e.headers),
@@ -166,28 +158,6 @@ function harnessSecrets(entry: Raw, before: Raw | undefined): string[] {
   ];
 }
 
-/** Secret problems of a raw preset; values unchanged from `before` (the settings now) are not checked. */
-function presetSecrets(raw: Raw, before: Raw | undefined): string[] {
-  const commandTexts = (r: Raw | undefined) =>
-    Array.isArray(r?.['startupCommands'])
-      ? (r['startupCommands'] as unknown[]).map((c) =>
-          typeof c === 'string'
-            ? c
-            : isRecord(c) && typeof c['text'] === 'string'
-              ? c['text']
-              : undefined,
-        )
-      : [];
-  const old = commandTexts(before);
-  return [
-    ...presetJsonProblems('configOptions', raw['configOptions'], before?.['configOptions']),
-    ...presetJsonProblems('meta', raw['meta'], before?.['meta']),
-    ...commandTexts(raw).flatMap((text, i) =>
-      textProblems(`startupCommands[${i}]`, text, old[i], false),
-    ),
-  ];
-}
-
 /**
  * Proposed preset JSON for a confirmation, in full. What this call brings in has passed the secret checks and is
  * shown as is; a string is masked (`shownValue`) only when it is unchanged from the user's settings (`before`, the
@@ -234,13 +204,6 @@ function describePreset(preset: StartPreset, beforeRaw: Raw | undefined): string
 
 const stringMap = z.record(z.string(), z.string());
 
-/** Indexes of the entries (harnesses or presets) whose trimmed `id` is `id`. */
-function idIndexes(list: readonly unknown[], id: string): number[] {
-  return list.flatMap((e, i) =>
-    isRecord(e) && typeof e['id'] === 'string' && e['id'].trim() === id ? [i] : [],
-  );
-}
-
 /** An error when a harness entry has more than one preset with `id` (`mergePresets` uses the last). */
 function duplicatePresets(presets: readonly unknown[], id: string, harnessId: string) {
   const n = idIndexes(presets, id).length;
@@ -266,7 +229,19 @@ export function registerConfigTools(server: McpServer, port: ConfigControlPort):
    * Dialog lines about the same name in the other scope. Sunbeam layers the scopes by whole entry
    * (`layerMcpServerSettings`), so nothing carries over between them; the user is told which entry applies here.
    */
-  const otherScopeNote = (name: string, scope: SettingsScope, removing: boolean): string[] => {
+  const otherScopeNote = (name: string, scope: SettingsScope, removing: boolean): string[] => [
+    ...settingsScopeNote(name, scope, removing),
+    // The parsed map: only a valid managed entry of that name replaces this one (never `Object.prototype` keys).
+    ...(parseMcpServers(port.managedServers(), 'managed', 'managed', () => undefined).get(
+      name.trim(),
+    )
+      ? [
+          '',
+          `Note: the managed server "${name}" replaces this entry as a whole wherever it is used.`,
+        ]
+      : []),
+  ];
+  const settingsScopeNote = (name: string, scope: SettingsScope, removing: boolean): string[] => {
     const other: SettingsScope = scope === 'user' ? 'workspace' : 'user';
     const servers = serversIn(other);
     if (typeof servers === 'string' || !(name in servers)) return [];
@@ -360,8 +335,11 @@ export function registerConfigTools(server: McpServer, port: ConfigControlPort):
     {
       title: 'List MCP servers',
       description:
-        'The MCP servers Sunbeam passes to sessions: `sunbeam.mcpServers` in user and workspace settings, and ' +
-        "each harness's own `mcpServers`. Env and header values are not shown, only their names. Servers in a " +
+        'The MCP servers Sunbeam passes to sessions: `sunbeam.mcpServers` in user and workspace settings, managed ' +
+        'servers (kept by Sunbeam, not in settings; read only here: change them in Manage MCP Servers), and each ' +
+        "harness's own `mcpServers`. On a name clash managed replaces workspace, which replaces user. " +
+        '`inDefaultSet` tells whether sessions using the default set get a server; others get it only when their ' +
+        'preset or New Session lists it. Env and header values are not shown, only their names. Servers in a ' +
         "session folder's `.mcp.json` are not listed (edit that file instead).",
       inputSchema: z.object({}),
       annotations: READ_ONLY,
@@ -397,7 +375,19 @@ export function registerConfigTools(server: McpServer, port: ConfigControlPort):
           ];
         });
       });
-      return json({ settings: scoped, harnesses: harnessServers });
+      const managedProblems: string[] = [];
+      const managed = parseMcpServers(port.managedServers(), 'managed', 'managed', (m) =>
+        managedProblems.push(m),
+      );
+      return json({
+        settings: scoped,
+        managed: {
+          readOnly: true,
+          servers: [...managed.values()].flatMap((e) => (e ? [serverSummary(e)] : [])),
+          ...(managedProblems.length ? { invalid: managedProblems } : {}),
+        },
+        harnesses: harnessServers,
+      });
     },
   );
 
@@ -483,6 +473,8 @@ export function registerConfigTools(server: McpServer, port: ConfigControlPort):
           ...(Object.keys(h).length ? { headers: h } : {}),
         };
       }
+      // #159: a server taken out of the default set stays out when an agent changes it.
+      if (before?.['default'] === false) raw = { ...raw, default: false };
       const { entry, problems } = parseServer(name, raw);
       if (!entry) return refuse(problems);
       // Values kept from the settings are the user's own; only what this call brings in is checked.

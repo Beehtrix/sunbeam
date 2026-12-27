@@ -4,12 +4,15 @@
  */
 import * as vscode from 'vscode';
 import { type HarnessRegistry } from '../../harness/HarnessRegistry';
+import { type ManagedMcpServers } from '../ManagedMcpServers';
 import { type Prompter } from '../../views/Prompter';
 import { type ConfigControlPort, type HarnessView, type SettingsScope } from './configControl';
 
 export interface VscodeConfigControlDeps {
   registry: Pick<HarnessRegistry, 'getAll'>;
   prompter: () => Prompter;
+  /** #159: the managed MCP servers (read only here). */
+  managed: Pick<ManagedMcpServers, 'all'>;
 }
 
 const target = (scope: SettingsScope) =>
@@ -34,6 +37,10 @@ export class VscodeConfigControl implements ConfigControlPort {
     await vscode.workspace.getConfiguration('sunbeam').update('mcpServers', value, target(scope));
   }
 
+  managedServers(): unknown {
+    return this.d.managed.all();
+  }
+
   harnessSettings(scope: SettingsScope): unknown {
     return inspect('harnesses', scope);
   }
@@ -48,7 +55,7 @@ export class VscodeConfigControl implements ConfigControlPort {
     return this.d.registry.getAll().map((h) => ({
       id: h.id,
       name: h.displayName,
-      builtin: h.source !== 'custom',
+      builtin: h.builtin === true,
       command: h.launch?.command,
       args: h.launch?.args ?? [],
       envNames: Object.keys(h.launch?.env ?? {}),

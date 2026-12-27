@@ -183,7 +183,7 @@ export function importItems(
 export const DEFAULTS_PRESET = '';
 
 /** One line describing start options, e.g. `mode = plan · /remote-control (again on reconnect) · _meta`. */
-function describeStartOptions(o: StartOptionsSpec | undefined): string {
+export function describeStartOptions(o: StartOptionsSpec | undefined): string {
   if (!o) return '';
   return [
     ...o.configOptions.map((c) => `${c.configId} = ${String(c.value)}`),
@@ -191,6 +191,10 @@ function describeStartOptions(o: StartOptionsSpec | undefined): string {
       c.rerunOnReconnect ? `${c.text} (again on reconnect)` : c.text,
     ),
     ...(o.meta && Object.keys(o.meta).length ? ['_meta'] : []),
+    // #159: a Custom MCP list (absent: Default, the default set).
+    ...(o.mcpServers
+      ? [`MCP servers: ${o.mcpServers.length ? o.mcpServers.join(', ') : 'none'}`]
+      : []),
   ].join(' · ');
 }
 

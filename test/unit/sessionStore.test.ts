@@ -88,6 +88,60 @@ suite('StateDeriver', () => {
 });
 
 suite('SessionStore', () => {
+  test('prompt suggestions (#88): replaced, cleared by a new turn, ignored while replaying', () => {
+    const { store } = newStore();
+    store.addSession(record('root'), { connected: true });
+    const s = () => store.getSession('root')!;
+    store.apply('root', [{ type: 'PromptSuggestionsReplaced', suggestions: ['a', 'b'] }]);
+    assert.deepEqual(s().promptSuggestions, ['a', 'b']);
+    store.apply('root', [{ type: 'PromptSuggestionsReplaced', suggestions: ['a', 'b'] }]);
+    assert.equal(s().promptSuggestionsSeq, 2, 'an identical list is a new update');
+    store.apply('root', [{ type: 'PromptSuggestionsReplaced', suggestions: [] }]);
+    assert.equal(s().promptSuggestions, undefined, 'an empty list withdraws them');
+    store.apply('root', [{ type: 'PromptSuggestionsReplaced', suggestions: ['a'] }]);
+    store.setPromptInFlight('root', true);
+    assert.equal(s().promptSuggestions, undefined, 'a new turn clears them');
+    store.setPromptInFlight('root', false);
+    for (const mode of ['keep', 'replay'] as const) {
+      store.apply('root', [{ type: 'PromptSuggestionsReplaced', suggestions: ['old'] }]);
+      store.beginReconnect('root', mode);
+      assert.equal(s().promptSuggestions, undefined, `a reconnect (${mode}) drops them`);
+      if (mode === 'replay') store.endReplay('root', true);
+    }
+    store.beginReconnect('root', 'replay');
+    store.apply('root', [{ type: 'PromptSuggestionsReplaced', suggestions: ['stale'] }]);
+    assert.equal(s().promptSuggestions, undefined, 'not part of history');
+  });
+
+  test('thought timing (#293): first and latest chunk of a live thought; none while replaying', () => {
+    const { store } = newStore();
+    store.addSession(record('root'), { connected: true });
+    const chunk = (text: string, messageId = 't1'): InternalEvent => ({
+      type: 'MessageChunk',
+      role: 'thought',
+      messageId,
+      text,
+    });
+    const item = (messageId: string) =>
+      store
+        .getSession('root')!
+        .transcript.find((t) => t.kind === 'message' && t.messageId === messageId);
+    store.apply('root', [chunk('a'), chunk('b'), chunk('c')]);
+    const live = item('t1');
+    assert.ok(live?.kind === 'message');
+    // The test clock ticks a second per read.
+    assert.equal(Date.parse(live.endedAt!) - Date.parse(live.startedAt!), 2000);
+    store.apply('root', [{ type: 'MessageChunk', role: 'agent', messageId: 'a1', text: 'x' }]);
+    const answer = item('a1');
+    assert.ok(answer?.kind === 'message');
+    assert.equal(answer.startedAt, undefined, 'only thoughts are timed');
+    store.beginReconnect('root', 'replay');
+    store.apply('root', [chunk('old', 't2')]);
+    const replayed = item('t2');
+    assert.ok(replayed?.kind === 'message');
+    assert.equal(replayed.startedAt, undefined, 'replayed: no timing');
+  });
+
   test('subagents: nesting, patch semantics, separate inheritance of roots', () => {
     const { store } = newStore();
     store.addSession(record('root'), { connected: true });
@@ -212,6 +266,79 @@ suite('SessionStore', () => {
     store.markViewed('root');
     assert.equal(store.isUnseen('root'), false);
     assert.ok(store.getSession('root')?.record.lastViewedTurnAt);
+  });
+
+  test('#303: endStoppedTurns ends only the turns open when the stop began, once', () => {
+    const { store } = newStore();
+    store.addSession(record('root'), { connected: true, protocolVersion: 1 });
+    const tool = (
+      toolCallId: string,
+      status: string | undefined,
+      kind?: string,
+    ): InternalEvent => ({
+      type: 'ToolCallUpsert',
+      toolCallId,
+      patch: { title: toolCallId, ...(status ? { status } : {}), ...(kind ? { kind } : {}) },
+      replace: false,
+    });
+    // An earlier turn that ended with a call left in progress: not the stop's business.
+    store.setPromptInFlight('root', true);
+    store.apply('root', [tool('stale', 'in_progress')]);
+    store.recordTurnEnd('root', 'end_turn');
+    store.setPromptInFlight('root', false);
+    // The turn the stop interrupts, with a running subagent and one that already finished.
+    store.setPromptInFlight('root', true);
+    store.apply('root', [
+      tool('done', 'completed'),
+      tool('run', 'in_progress', 'execute'),
+      sub('a', {}),
+      sub('b', {}),
+    ]);
+    store.apply('a', [
+      { type: 'StateChanged', state: { state: 'running' } },
+      tool('wait', 'pending'),
+      tool('new', undefined),
+      tool('bad', 'failed'),
+    ]);
+    store.apply('b', [
+      { type: 'StateChanged', state: { state: 'running' } },
+      tool('old-b', 'in_progress'),
+      { type: 'StateChanged', state: { state: 'idle', stopReason: 'end_turn' } },
+    ]);
+    const scope = store.openTurns('root');
+    assert.deepEqual([...scope].sort(), ['a', 'root']);
+    // The agent answers the cancel for the root (its walkthrough is built while `run` is in progress).
+    store.recordTurnEnd('root', 'cancelled');
+    store.setPromptInFlight('root', false);
+    store.setConnected('root', false);
+    const events: string[] = [];
+    store.onDidUpdateToolCall((e) => events.push(`${e.sessionId}/${e.toolCall.toolCallId}`));
+    store.endStoppedTurns(scope);
+    store.endStoppedTurns(scope);
+    const status = (id: string, tc: string) => store.get(id)?.toolCalls.get(tc)?.status;
+    assert.equal(status('root', 'stale'), 'in_progress', 'earlier turns untouched');
+    assert.equal(status('root', 'done'), 'completed');
+    assert.equal(status('root', 'run'), 'cancelled');
+    assert.equal(status('a', 'wait'), 'cancelled');
+    assert.equal(status('a', 'new'), 'cancelled');
+    assert.equal(status('a', 'bad'), 'failed');
+    assert.equal(status('b', 'old-b'), 'in_progress', 'not interrupted by the stop');
+    assert.deepEqual(events.sort(), ['a/new', 'a/wait', 'root/run'], 'announced once each');
+    const ends = (id: string) =>
+      store
+        .get(id)!
+        .transcript.filter((t) => t.kind === 'turnEnd')
+        .map((t) => t.stopReason);
+    assert.deepEqual(ends('root'), ['end_turn', 'cancelled'], "the agent's own end, no second one");
+    assert.deepEqual(ends('a'), ['cancelled']);
+    assert.deepEqual(ends('b'), ['end_turn']);
+    const last = store.get('root')!.transcript.findLast((t) => t.kind === 'turnEnd');
+    assert.deepEqual(
+      last?.kind === 'turnEnd' ? last.summary?.commands.map((c) => c.outcome) : undefined,
+      ['cancelled'],
+      'the walkthrough shows the command cancelled',
+    );
+    assert.equal(store.get('a')?.reportedState?.state, 'idle');
   });
 
   test('cost rule: each session shows only its own cost; missing = unknown', () => {
@@ -398,6 +525,85 @@ suite('Steering and async questions (#84)', () => {
     assert.equal(turnActive({ state: 'running', pendingRequests: [] }), true);
     assert.equal(turnActive({ state: 'idle', pendingRequests: [], promptInFlight: true }), true);
     assert.equal(turnActive({ state: 'idle', pendingRequests: [] }), false);
+  });
+
+  test('generated prompts (#231): a v1 message carries its name; v2 names by ID or by the text sent, never in a replay', () => {
+    const { store } = newStore();
+    store.addSession(record('root'), { connected: true });
+    const user = (messageId: string, text: string, title?: string): InternalEvent => ({
+      type: 'MessageUpsert',
+      role: 'user',
+      messageId,
+      text,
+      ...(title ? { title } : {}),
+    });
+    const titles = () =>
+      (store.get('root')?.transcript ?? []).flatMap((t) =>
+        t.kind === 'message' ? [`${t.messageId}:${t.title ?? '-'}`] : [],
+      );
+    store.apply('root', [user('local-1', 'review it', 'Review changes')]);
+    // A pending name goes to the message with the text sent, not to another user message before it.
+    store.expectTitle('root', 'Fix review finding', 'Fix this review finding:\n\n[P1] x');
+    store.apply('root', [{ type: 'MessageUpsert', role: 'agent', messageId: 'a', text: 'hm' }]);
+    store.apply('root', [user('inj', 'command output')]);
+    store.apply('root', [user('m2', 'Fix this review finding:\n\n[P1] x')]);
+    store.apply('root', [user('m3', 'Fix this review finding:\n\n[P1] x')]);
+    assert.deepEqual(titles(), [
+      'local-1:Review changes',
+      'a:-',
+      'inj:-',
+      'm2:Fix review finding',
+      'm3:-',
+    ]);
+    // A whole message must be the text sent: a steer that only starts it is not named (review).
+    store.expectTitle('root', 'Review', 'Review all changes');
+    store.apply('root', [user('st', 'Review')]);
+    store.apply('root', [user('real', 'Review all changes')]);
+    assert.deepEqual(titles().slice(-2), ['st:-', 'real:Review']);
+    // A first chunk names provisionally: dropped (and re-armed) once the message grows away from the text sent.
+    const chunk = (messageId: string, text: string): InternalEvent => ({
+      type: 'MessageChunk',
+      role: 'user',
+      messageId,
+      text,
+    });
+    store.expectTitle('root', 'Review', 'Review all changes');
+    store.apply('root', [chunk('c1', 'Review'), chunk('c1', ' only the docs')]);
+    store.apply('root', [chunk('c2', 'Review all'), chunk('c2', ' changes')]);
+    assert.deepEqual(titles().slice(-2), ['c1:-', 'c2:Review']);
+    // The confirmed ID moves a provisional name to the right message.
+    store.expectTitle('root', 'Review', 'Review all changes');
+    store.apply('root', [chunk('c3', 'Review')]);
+    store.apply('root', [user('c4', 'Review all changes')]);
+    store.nameMessage('root', 'c4', 'Review');
+    assert.deepEqual(titles().slice(-2), ['c3:-', 'c4:Review']);
+    store.expectTitle('root', undefined);
+    // A first chunk matches the start of the text sent.
+    store.expectTitle('root', 'Review', 'Review the branch');
+    store.apply('root', [{ type: 'MessageChunk', role: 'user', messageId: 'm4', text: 'Review ' }]);
+    // Withdrawn: nothing takes it.
+    store.expectTitle('root', 'Gone', 'gone');
+    store.expectTitle('root', undefined);
+    store.apply('root', [user('m5', 'gone')]);
+    assert.deepEqual(titles().slice(-2), ['m4:Review', 'm5:-']);
+    // By ID (a steer response): before or after the message arrives, whatever its text.
+    store.apply('root', [user('s1', 'steered first')]);
+    store.nameMessage('root', 's1', 'Steer one');
+    store.nameMessage('root', 's2', 'Steer two');
+    store.expectTitle('root', 'Unrelated', 'other');
+    store.apply('root', [{ type: 'MessageChunk', role: 'user', messageId: 's2', text: 'later' }]);
+    assert.deepEqual(titles().slice(-2), ['s1:Steer one', 's2:Steer two']);
+    // A replayed message never takes a name.
+    store.expectTitle('root', 'Pending', 'old prompt');
+    store.beginReconnect('root', 'replay');
+    store.expectTitle('root', 'Pending', 'old prompt');
+    store.nameMessage('root', 'r1', 'By id');
+    store.apply('root', [user('r1', 'old prompt')]);
+    store.endReplay('root', true);
+    assert.deepEqual(titles(), ['r1:-']);
+    // Queued prompts keep their name.
+    store.enqueuePrompt('root', 'later', [], 'Review changes');
+    assert.equal(store.getSession('root')?.queuedPrompts[0]?.title, 'Review changes');
   });
 
   test('markSteered tags the v2 user message whether it arrives before or after the response', () => {

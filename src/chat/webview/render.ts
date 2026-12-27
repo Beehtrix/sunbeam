@@ -1,11 +1,16 @@
 import { appendAnsi } from './ansi';
 import { h, icon, themeColor } from './dom';
-import { formatBytes, imageDataUri } from './images';
+import { renderHtmlPreview } from './htmlPreview';
+import { audioDataUri, formatBytes, imageDataUri } from './images';
 import { renderCode, renderMarkdown } from './markdown';
+import { blockBoundary } from './textSplit';
 import {
   type ImageView,
   type ChatItem,
   type ElicitationFieldView,
+  type FileCardAction,
+  type FileCardView,
+  type MessageFile,
   type DelegationState,
   type ReviewPart,
   type ToolBlock,
@@ -16,6 +21,12 @@ export interface RenderContext {
   post(message: WebviewMessage): void;
   /** Open/closed state of collapsible sections, by `<itemId>/<section>`; survives re-rendering. */
   open: Map<string, boolean>;
+  /** Selected findings of a review for Fix Selected (#164), as finding keys by item id; survives re-rendering. */
+  selectedFindings: Map<string, Set<string>>;
+  /** Reviews whose Fix All / Fix Selected waits for the host's `findingsSent` (#164), by item id. */
+  fixPending: Set<string>;
+  /** The rendered Fix All / Fix Selected controls of a review (#164), by item id: told the host's answer. */
+  findingControls: Map<string, { sent(ok: boolean): void }>;
   /** Scrolls to a chat item and highlights it (a walkthrough's command reveals its tool card, #73). */
   reveal(itemId: string): void;
   /** Image data by `ImageView.key` (#59), as received from the host. */
@@ -50,6 +61,301 @@ function imageElement(ctx: RenderContext, view: ImageView): HTMLElement {
     ctx.post({ type: 'openImage', mimeType: image.mimeType, data: image.data });
   });
   return button;
+}
+
+/** A file card's actions (#187), by source: label and codicon, in toolbar order. */
+const FILE_ACTIONS: Record<FileCardAction, { icon: string; label: string }> = {
+  preview: { icon: 'open-preview', label: 'Preview' },
+  open: { icon: 'go-to-file', label: 'Open in Editor' },
+  openSide: { icon: 'split-horizontal', label: 'Open to the Side' },
+  openDefault: { icon: 'play', label: 'Open in Default App' },
+  saveAs: { icon: 'save-as', label: 'Save As…' },
+  revealExplorer: { icon: 'list-tree', label: 'Reveal in Explorer' },
+  revealOs: { icon: 'folder-opened', label: 'Reveal in File Manager' },
+  copyPath: { icon: 'copy', label: 'Copy Path' },
+};
+
+/** The actions a card offers (#187): what its source allows. */
+function fileActions(
+  card: FileCardView,
+): { action: FileCardAction; label: string; icon: string }[] {
+  const pick = (...actions: FileCardAction[]) =>
+    actions
+      .filter((a) => a !== 'openDefault' || card.defaultApp)
+      .map((a) => ({ action: a, ...FILE_ACTIONS[a] }));
+  switch (card.source) {
+    case 'file':
+      return card.missing
+        ? pick('copyPath')
+        : pick(
+            'preview',
+            'open',
+            'openSide',
+            'openDefault',
+            'saveAs',
+            'revealExplorer',
+            'revealOs',
+            'copyPath',
+          );
+    case 'embedded':
+      return card.unavailable ? [] : pick('preview', 'open', 'openSide', 'openDefault', 'saveAs');
+    case 'remote':
+      return [
+        { action: 'open', icon: 'link-external', label: 'Open in Browser' },
+        { action: 'copyPath', icon: 'copy', label: 'Copy Link' },
+      ];
+    case 'link':
+      return [{ action: 'copyPath', icon: 'copy', label: 'Copy URI' }];
+  }
+}
+
+/**
+ * A file the agent returned (#187): icon, name, size and type, a thumbnail for images, inline text for small
+ * embedded text, and its actions. The name runs the first action (Preview, or Open for links).
+ */
+function fileCardElement(ctx: RenderContext, itemId: string, card: FileCardView): HTMLElement {
+  const post = (action: FileCardAction) => {
+    ctx.post({ type: 'fileAction', itemId, index: card.index, ref: card.ref, action });
+  };
+  const actions = fileActions(card);
+  const first = actions.find((a) => a.action === 'preview' || a.action === 'open');
+  const facts = [
+    card.bytes === undefined ? '' : formatBytes(card.bytes),
+    card.mimeType ?? '',
+  ].filter(Boolean);
+  const flags: [string, string, string][] = [];
+  if (card.missing) flags.push(['warning', 'Missing', 'The file was moved or deleted']);
+  if (card.unavailable)
+    flags.push(['info', 'Not kept', 'Embedded content is not kept after a reload']);
+  if (card.outside)
+    flags.push(['shield', 'Outside session folders', 'Opening it asks for confirmation first']);
+  if (card.tooLarge)
+    flags.push(['info', 'Too large to show', 'Larger than sunbeam.chat.inlineContentLimit']);
+  const name = first
+    ? h(
+        'button',
+        { class: 'file-card-name link-button', title: `${first.label}: ${card.name}` },
+        card.name,
+      )
+    : h('span', { class: 'file-card-name' }, card.name);
+  if (first)
+    name.addEventListener('click', () => {
+      post(first.action);
+    });
+  const toolbar = h(
+    'div',
+    { class: 'file-card-actions' },
+    ...actions.map((a) => {
+      const b = h(
+        'button',
+        {
+          class: 'icon-button',
+          title: a.label,
+          'aria-label': a.label,
+          'data-action': `file-${a.action}`,
+        },
+        icon(a.icon),
+      );
+      b.addEventListener('click', () => {
+        post(a.action);
+      });
+      return b;
+    }),
+  );
+  // The thumbnail runs the card's first action on the file itself (a `data:` image, accepted types only, #59).
+  const image = card.image?.key ? ctx.image(card.image.key) : undefined;
+  const src = image && imageDataUri(image.mimeType, image.data);
+  let thumbnail: HTMLElement | null = null;
+  if (src) {
+    // A `send_file` image is a large preview (#241): as wide as the chat column allows, up to a fixed height.
+    const large = card.preview === 'image' ? ' file-preview-image' : '';
+    const img = h('img', { class: `inline-image${large}`, src, alt: card.name });
+    if (first) {
+      thumbnail = h(
+        'button',
+        { class: `image-button${large}`, title: `${first.label}: ${card.name}` },
+        img,
+      );
+      thumbnail.addEventListener('click', () => {
+        post(first.action);
+      });
+    } else thumbnail = img;
+  }
+  // Inline audio (#188): the browser's own player, never played automatically; a `data:` URI of an accepted type only.
+  const audioData = card.audio?.key ? ctx.image(card.audio.key) : undefined;
+  const audioSrc = audioData && audioDataUri(audioData.mimeType, audioData.data);
+  const player = audioSrc
+    ? h('audio', {
+        class: 'file-card-audio',
+        controls: true,
+        preload: 'none',
+        src: audioSrc,
+        'aria-label': `Play ${card.name}`,
+      })
+    : null;
+  return h(
+    'div',
+    {
+      class: `file-card${card.missing || card.unavailable ? ' file-card-gone' : ''}`,
+      'data-file-source': card.source,
+      'data-file-name': card.name,
+      'data-item-id': itemId,
+      'data-file-index': String(card.index),
+      'data-file-ref': card.ref,
+    },
+    h(
+      'div',
+      { class: 'file-card-head' },
+      icon(card.icon),
+      h(
+        'div',
+        { class: 'file-card-title' },
+        name,
+        facts.length ? h('span', { class: 'muted file-card-facts' }, facts.join(' · ')) : null,
+        ...flags.map(([i, label, title]) =>
+          h('span', { class: `file-card-flag file-card-flag-${i}`, title }, icon(i), ` ${label}`),
+        ),
+        card.detail
+          ? h('div', { class: 'muted file-card-detail', title: card.detail }, card.detail)
+          : null,
+      ),
+      toolbar,
+    ),
+    thumbnail,
+    player,
+    card.text !== undefined &&
+      (card.preview === 'markdown' || card.preview === 'text' || card.preview === 'html')
+      ? filePreview(ctx, itemId, card, card.preview, card.text)
+      : card.previewOmitted
+        ? h(
+            'div',
+            { class: 'muted file-preview-note', 'data-preview-omitted': '' },
+            'Not previewed: this chat already shows a lot of file text. Open the file to see it.',
+          )
+        : card.text !== undefined
+          ? collapsible(
+              ctx,
+              `${itemId}/file${String(card.index)}`,
+              false,
+              [icon('file-text'), ' Content'],
+              [
+                renderCode([{ lang: '', text: card.text }], (code) => {
+                  ctx.post({ type: 'copy', text: code });
+                }),
+              ],
+              'file-card-text',
+            )
+          : null,
+  );
+}
+
+/** Lines a collapsed text preview shows (#241); Markdown is cut off by height (CSS) once it is this long. */
+const PREVIEW_LINES = 20;
+/** Markdown (or HTML, #243) at least this long is capped too, even in few (long) lines. */
+const PREVIEW_MARKDOWN_CHARS = 2000;
+/** A collapsed text preview shows at most this many characters, also in few (long) lines (#241 review). */
+const PREVIEW_TEXT_CHARS = 4000;
+
+/**
+ * A `send_file` card's content (#241): rendered Markdown or a sanitized static render of an HTML file (#243) cut off
+ * at a fixed height, or the first lines of a text file, highlighted by its extension; "Show more" shows all of it (up to what the host read). Expanded or not survives
+ * re-renders, not a reload.
+ */
+function filePreview(
+  ctx: RenderContext,
+  itemId: string,
+  card: FileCardView,
+  kind: 'markdown' | 'text' | 'html',
+  text: string,
+): HTMLElement {
+  const key = `${itemId}/preview${String(card.index)}`;
+  const lines = text.split('\n');
+  const long =
+    lines.length > PREVIEW_LINES ||
+    text.length > (kind === 'text' ? PREVIEW_TEXT_CHARS : PREVIEW_MARKDOWN_CHARS);
+  const expanded = long && (ctx.open.get(key) ?? false);
+  const capped = long && !expanded;
+  const onCopy = (code: string) => {
+    ctx.post({ type: 'copy', text: code });
+  };
+  let body: HTMLElement;
+  if (kind === 'markdown') body = md(ctx, text);
+  else if (kind === 'html') body = renderHtmlPreview(text, htmlImageUris(ctx, card));
+  else {
+    const dot = card.name.lastIndexOf('.');
+    const lang = dot < 0 ? '' : card.name.slice(dot + 1).toLowerCase();
+    const shown = capped
+      ? lines.slice(0, PREVIEW_LINES).join('\n').slice(0, PREVIEW_TEXT_CHARS)
+      : text;
+    // Copies all the host read, which for a truncated file is only its start: the title says so.
+    body = renderCode([{ lang, text: shown }], onCopy, {
+      title: card.truncated ? 'Copy shown text (the start of the file)' : 'Copy text',
+      text,
+    });
+  }
+  const el = h(
+    'div',
+    {
+      class: `file-preview file-preview-${kind}${capped ? ' file-preview-capped' : ''}`,
+      'data-preview': kind,
+    },
+    body,
+  );
+  const more = long
+    ? button(
+        expanded ? 'Show less' : 'Show more',
+        () => {
+          ctx.open.set(key, !expanded);
+          wrapper.replaceWith(filePreview(ctx, itemId, card, kind, text));
+        },
+        { class: 'link-button file-preview-more' },
+      )
+    : null;
+  if (more) more.setAttribute('data-action', 'file-preview-more');
+  const note =
+    card.truncated && !capped
+      ? h(
+          'div',
+          { class: 'muted file-preview-note' },
+          'Only the start of the file is shown. Open it for the rest.',
+        )
+      : null;
+  const wrapper = h('div', { class: 'file-preview-wrap' }, el, note, more);
+  return wrapper;
+}
+
+/** An HTML preview's local images (#243) as `data:` URIs by `src`, those whose data the webview holds. */
+function htmlImageUris(ctx: RenderContext, card: FileCardView): Record<string, string> {
+  const uris: Record<string, string> = {};
+  for (const [src, key] of Object.entries(card.htmlImages ?? {})) {
+    const image = ctx.image(key);
+    const uri = image && imageDataUri(image.mimeType, image.data);
+    if (uri) uris[src] = uri;
+  }
+  return uris;
+}
+
+/** Markdown with file cards at their offsets (#187); without files, just the Markdown. */
+function textWithFiles(
+  ctx: RenderContext,
+  itemId: string,
+  text: string,
+  files: readonly MessageFile[] | undefined,
+): HTMLElement[] {
+  if (!files?.length) return [md(ctx, text)];
+  const out: HTMLElement[] = [];
+  let from = 0;
+  for (const f of [...files].sort((a, b) => a.at - b.at)) {
+    // Never inside a code fence or a paragraph/list (#187): the card goes after the block its offset falls in.
+    const cut = Math.max(blockBoundary(text, Math.max(f.at, from)), from);
+    const chunk = text.slice(from, cut);
+    if (chunk.trim()) out.push(md(ctx, chunk));
+    out.push(fileCardElement(ctx, itemId, f.card));
+    from = cut;
+  }
+  const rest = text.slice(from);
+  if (rest.trim()) out.push(md(ctx, rest));
+  return out;
 }
 
 function imageRow(
@@ -107,6 +413,19 @@ function collapsible(
   return details;
 }
 
+/** One turn of the thinking bulb (#293); the same in `chat.css`. */
+const THOUGHT_SPIN_MS = 1600;
+
+/**
+ * #293: the yellow bulb, rotating while the agent thinks. Every chunk rebuilds the item, so the animation is
+ * phased to the page's clock: a new bulb carries on where the one it replaces was, rather than starting over.
+ */
+function thoughtBulb(spinning: boolean): HTMLElement {
+  const bulb = icon('lightbulb', spinning ? 'thought-bulb thinking' : 'thought-bulb');
+  if (spinning) bulb.style.animationDelay = `-${Math.round(performance.now() % THOUGHT_SPIN_MS)}ms`;
+  return bulb;
+}
+
 function md(ctx: RenderContext, text: string): HTMLElement {
   return renderMarkdown(text, (code) => {
     ctx.post({ type: 'copy', text: code });
@@ -124,7 +443,7 @@ function link(label: string, onClick: () => void, title?: string): HTMLElement {
 
 function button(
   label: Node | string,
-  onClick: () => void,
+  onClick: (event: MouseEvent) => void,
   options: { class?: string; title?: string; disabled?: boolean } = {},
 ): HTMLButtonElement {
   const b = h('button', {
@@ -274,6 +593,8 @@ function toolBlock(ctx: RenderContext, itemId: string, toolCallId: string, block
       });
     case 'image':
       return imageElement(ctx, block);
+    case 'file':
+      return fileCardElement(ctx, itemId, block.card);
     case 'diff':
       return diffBlock(ctx, itemId, toolCallId, block);
     case 'changes':
@@ -504,26 +825,53 @@ function walkthroughCard(
   );
 }
 
+/**
+ * An answered permission request (#162), compact like a tool call: one line with the title (cut to fit, full title
+ * on hover) and the outcome, collapsed by default and expanding to the request's details; a plain row when there
+ * are none.
+ */
+function answeredPermission(
+  ctx: RenderContext,
+  item: Extract<ChatItem, { kind: 'permission' }>,
+  outcome: string,
+): HTMLElement {
+  const label = outcome.trim() || 'Answered';
+  const summary = [
+    icon('shield', 'kind'),
+    ' ',
+    h('span', { class: 'request-title', title: item.title }, item.title),
+    ' ',
+    // The option label is the agent's and can be long: cut to fit on one line, in full on hover (#162).
+    h('span', { class: 'outcome', title: label }, icon('check'), ` ${label}`),
+  ];
+  const body: HTMLElement[] = [];
+  if (item.toolTitle && item.toolTitle !== item.title)
+    body.push(h('div', { class: 'muted' }, item.toolTitle));
+  if (item.description) body.push(md(ctx, item.description));
+  if (item.inputSummary) body.push(h('pre', { class: 'input-summary' }, item.inputSummary));
+  return h(
+    'div',
+    { class: 'card request permission answered', 'data-key': item.key },
+    body.length
+      ? collapsible(ctx, `${item.id}/details`, false, summary, body)
+      : h('div', { class: 'permission-row' }, ...summary),
+  );
+}
+
 function permissionCard(
   ctx: RenderContext,
   item: Extract<ChatItem, { kind: 'permission' }>,
 ): HTMLElement {
+  if (item.outcome !== undefined) return answeredPermission(ctx, item, item.outcome);
   const card = h(
     'div',
-    {
-      class: `card request permission ${item.outcome ? 'answered' : 'pending'}`,
-      'data-key': item.key,
-    },
+    { class: 'card request permission pending', 'data-key': item.key },
     h('div', { class: 'request-title' }, icon('shield'), ' ', item.title),
   );
   if (item.toolTitle && item.toolTitle !== item.title)
     card.append(h('div', { class: 'muted' }, item.toolTitle));
   if (item.description) card.append(md(ctx, item.description));
   if (item.inputSummary) card.append(h('pre', { class: 'input-summary' }, item.inputSummary));
-  if (item.outcome) {
-    card.append(h('div', { class: 'outcome' }, icon('check'), ` ${item.outcome}`));
-    return card;
-  }
   const buttons = h('div', { class: 'buttons' });
   for (const o of item.options) {
     const b = button(
@@ -746,8 +1094,20 @@ function elicitationCard(
   return card;
 }
 
-/** Markdown, or a finding card with its severity, location link and "Ask agent to fix" (#82). */
-function reviewPart(ctx: RenderContext, itemId: string, part: ReviewPart): HTMLElement {
+const FIX_ONE = 'Ask agent to fix this finding';
+const FIX_ALL = 'Ask agent to fix every finding of this review in one prompt';
+const FIX_SELECTED = 'Ask agent to fix the selected findings in one prompt';
+
+/**
+ * Markdown, or a finding card (#82) with its severity, location link and fix button after the title (#164); with
+ * `select`, a checkbox before the severity for Fix Selected.
+ */
+function reviewPart(
+  ctx: RenderContext,
+  itemId: string,
+  part: ReviewPart,
+  select?: (index: number, on: boolean) => void,
+): HTMLElement {
   if (part.kind === 'text') return md(ctx, part.text);
   const location = part.link
     ? link(
@@ -758,36 +1118,147 @@ function reviewPart(ctx: RenderContext, itemId: string, part: ReviewPart): HTMLE
         'Open the file at this line',
       )
     : h('span', { class: 'muted' }, part.location);
+  const head = h(
+    'div',
+    { class: 'finding-head' },
+    h('span', { class: `severity level-${part.level}` }, part.severity),
+    h('div', { class: 'finding-title' }, md(ctx, part.title)),
+  );
   const card = h(
     'div',
     { class: `card finding level-${part.level}`, 'data-finding': String(part.index) },
-    h(
-      'div',
-      { class: 'finding-head' },
-      h('span', { class: `severity level-${part.level}` }, part.severity),
-      h('div', { class: 'finding-title' }, md(ctx, part.title)),
-    ),
+    head,
     h('div', { class: 'finding-location' }, icon('file'), ' ', location),
   );
   if (part.body) card.append(h('div', { class: 'finding-body' }, md(ctx, part.body)));
-  if (part.fixable)
-    card.append(
-      h(
-        'div',
-        { class: 'buttons' },
-        button(
-          'Ask agent to fix',
-          () => {
-            ctx.post({ type: 'fixFinding', itemId, index: part.index });
-          },
-          {
-            class: 'button secondary',
-            title: 'Send this finding to the agent and ask it to fix it',
-          },
-        ),
-      ),
-    );
+  if (!part.fixable) return card;
+  const fix = h(
+    'button',
+    { class: 'icon-button finding-fix', title: FIX_ONE, 'aria-label': FIX_ONE },
+    icon('lightbulb-sparkle'),
+  );
+  fix.addEventListener('click', (event) => {
+    if (event.detail > 1) return; // a double click asks once
+    ctx.post({ type: 'fixFinding', itemId, index: part.index, key: part.key });
+  });
+  head.append(fix);
+  if (select) {
+    const box = h('input', {
+      type: 'checkbox',
+      class: 'finding-select',
+      'aria-label': 'Select this finding for Fix Selected',
+    });
+    box.addEventListener('change', () => {
+      select(part.index, box.checked);
+    });
+    head.prepend(box);
+  }
   return card;
+}
+
+/**
+ * Selection keys of an item's fixable findings by index, in card order (#164): the finding's head plus its
+ * occurrence among identical ones, so a selection follows the finding when a re-render (the answer still streaming)
+ * moves it to another index or grows its body. Not the host's fingerprint (`ReviewPart.key`), which changes with
+ * the body; that one goes with the request, so the host refuses findings that changed since they were rendered.
+ */
+function selectionKeys(parts: ReviewPart[]): Map<number, string> {
+  const keys = new Map<number, string>();
+  const seen = new Map<string, number>();
+  for (const p of parts) {
+    if (p.kind !== 'finding' || !p.fixable) continue;
+    const base = [p.severity, p.title, p.location].join('\u0000');
+    const n = seen.get(base) ?? 0;
+    seen.set(base, n + 1);
+    keys.set(p.index, `${base}\u0000${n}`);
+  }
+  return keys;
+}
+
+/**
+ * A review answer's parts (#82). From two fixable findings (#164) each card gets a checkbox and a Fix All / Fix
+ * Selected button follows the parts. The selection lives in `ctx.selectedFindings`, so re-renders keep it. After a
+ * click the controls wait, disabled, for the host's answer (`findingsSent`): a second click cannot turn into Fix All,
+ * and a refused request keeps the selection.
+ */
+function reviewParts(ctx: RenderContext, itemId: string, parts: ReviewPart[]): HTMLElement[] {
+  const keys = selectionKeys(parts);
+  const fingerprints = new Map(
+    parts.flatMap((p) => (p.kind === 'finding' && keys.has(p.index) ? [[p.index, p.key]] : [])),
+  );
+  if (keys.size < 2) {
+    ctx.findingControls.delete(itemId);
+    return parts.map((p) => reviewPart(ctx, itemId, p));
+  }
+  const live = new Set(keys.values());
+  const selected = new Set(
+    [...(ctx.selectedFindings.get(itemId) ?? [])].filter((k) => live.has(k)),
+  );
+  const isSelected = (index: number) => {
+    const key = keys.get(index);
+    return key !== undefined && selected.has(key);
+  };
+  const label = h('span', { class: 'fix-findings-label' });
+  const footer = button(
+    h('span', { class: 'fix-findings-content' }, icon('lightbulb-sparkle'), label),
+    (event) => {
+      // Only the first click of a gesture: the host may answer the first before the second arrives, and by then
+      // the cleared selection would turn a double click's second click into Fix All.
+      if (event.detail > 1 || ctx.fixPending.has(itemId)) return;
+      const indices = [...keys.keys()].filter(isSelected);
+      const sent = indices.length ? indices : [...keys.keys()];
+      ctx.fixPending.add(itemId);
+      update();
+      ctx.post({
+        type: 'fixFindings',
+        itemId,
+        ...(indices.length ? { indices } : {}),
+        keys: sent.map((i) => fingerprints.get(i) ?? ''),
+      });
+    },
+    { class: 'button secondary fix-findings' },
+  );
+  footer.dataset['action'] = 'fix-findings';
+  const cards = new Map<number, HTMLElement>();
+  const update = () => {
+    if (selected.size) ctx.selectedFindings.set(itemId, new Set(selected));
+    else ctx.selectedFindings.delete(itemId);
+    const pending = ctx.fixPending.has(itemId);
+    label.textContent = selected.size ? `Fix Selected (${selected.size})` : 'Fix All';
+    footer.title = selected.size ? FIX_SELECTED : FIX_ALL;
+    footer.disabled = pending;
+    for (const [index, card] of cards) {
+      const on = isSelected(index);
+      card.classList.toggle('selected', on);
+      const box = card.querySelector<HTMLInputElement>('.finding-select');
+      if (box) {
+        box.checked = on;
+        box.disabled = pending;
+      }
+    }
+  };
+  const select = (index: number, on: boolean) => {
+    const key = keys.get(index);
+    if (key === undefined) return;
+    if (on) selected.add(key);
+    else selected.delete(key);
+    update();
+  };
+  const elements = parts.map((p) => {
+    const el = reviewPart(ctx, itemId, p, select);
+    if (p.kind === 'finding' && keys.has(p.index)) cards.set(p.index, el);
+    return el;
+  });
+  ctx.findingControls.set(itemId, {
+    sent: (ok) => {
+      ctx.fixPending.delete(itemId);
+      // Sent: the selection is done with. Refused: kept, to try again.
+      if (ok) selected.clear();
+      update();
+    },
+  });
+  update();
+  return [...elements, h('div', { class: 'buttons fix-findings-row' }, footer)];
 }
 
 const DELEGATION_ICONS: Record<DelegationState, string> = {
@@ -801,7 +1272,7 @@ const DELEGATION_ICONS: Record<DelegationState, string> = {
 
 /**
  * A prompt run on a temporary session (#134): its state, Open and Cancel, and for a finished review the answer
- * with its finding cards ("Ask agent to fix" goes to this chat's agent).
+ * with its finding cards (their fix buttons go to this chat's agent).
  */
 function delegationCard(
   ctx: RenderContext,
@@ -844,7 +1315,7 @@ function delegationCard(
     );
   const card = h('div', { class: `card delegation state-${item.state}` }, head);
   if (item.detail) card.append(h('div', { class: 'muted delegation-detail' }, item.detail));
-  if (item.review) card.append(...item.review.map((p) => reviewPart(ctx, item.id, p)));
+  if (item.review) card.append(...reviewParts(ctx, item.id, item.review));
   else if (item.text) card.append(md(ctx, item.text));
   return card;
 }
@@ -854,7 +1325,21 @@ export function renderItem(ctx: RenderContext, item: ChatItem): HTMLElement {
   let el: HTMLElement;
   switch (item.kind) {
     case 'user':
-      el = h('div', { class: 'message user' }, md(ctx, item.text));
+      // A generated prompt (#231) shows collapsed under its name; the summary toggles the text.
+      el = h(
+        'div',
+        { class: 'message user' },
+        item.title
+          ? collapsible(
+              ctx,
+              `${item.id}/prompt`,
+              false,
+              [h('span', { class: 'prompt-title' }, item.title)],
+              [md(ctx, item.text)],
+              'prompt-fold',
+            )
+          : md(ctx, item.text),
+      );
       if (item.steered) {
         el.classList.add('steered');
         el.prepend(
@@ -887,8 +1372,11 @@ export function renderItem(ctx: RenderContext, item: ChatItem): HTMLElement {
         'div',
         { class: 'message agent' },
         ...(item.review
-          ? item.review.map((p) => reviewPart(ctx, item.id, p))
-          : [md(ctx, item.text)]),
+          ? [
+              ...reviewParts(ctx, item.id, item.review),
+              ...(item.files ?? []).map((f) => fileCardElement(ctx, item.id, f.card)),
+            ]
+          : textWithFiles(ctx, item.id, item.text, item.files)),
         imageRow(ctx, item.images),
       );
       break;
@@ -897,8 +1385,12 @@ export function renderItem(ctx: RenderContext, item: ChatItem): HTMLElement {
         ctx,
         `${item.id}/thought`,
         false,
-        [icon('lightbulb'), ' Thinking…'],
-        [md(ctx, item.text), imageRow(ctx, item.images)].filter(
+        // #293: like Claude.ai: the latest sentence while thinking (the bulb rotates), then "Thought for 12s".
+        [
+          thoughtBulb(item.streaming),
+          h('span', { class: 'thought-label', title: item.label }, item.label),
+        ],
+        [...textWithFiles(ctx, item.id, item.text, item.files), imageRow(ctx, item.images)].filter(
           (n): n is HTMLElement => n !== null,
         ),
         'thought',
@@ -910,23 +1402,36 @@ export function renderItem(ctx: RenderContext, item: ChatItem): HTMLElement {
     case 'plan':
       el = planCard(ctx, item);
       break;
-    case 'sessionMessage':
-      el = h(
-        'div',
-        { class: 'card session-message' },
-        h(
-          'div',
-          { class: 'muted' },
-          item.direction === 'from' ? '↘ from ' : '↗ to ',
-          item.otherId
-            ? link(item.otherTitle, () => {
-                ctx.post({ type: 'openChat', sessionId: item.otherId ?? '' });
-              })
-            : item.otherTitle,
-        ),
-        md(ctx, item.text),
-      );
+    case 'sessionMessage': {
+      const head = [
+        item.direction === 'from' ? '↘ from ' : '↗ to ',
+        item.otherId
+          ? link(item.otherTitle, () => {
+              ctx.post({ type: 'openChat', sessionId: item.otherId ?? '' });
+            })
+          : item.otherTitle,
+      ];
+      // A message between a session and its subagent (#260) folds like a tool call, collapsed by default.
+      el = item.subagent
+        ? h(
+            'div',
+            { class: 'card session-message' },
+            collapsible(
+              ctx,
+              `${item.id}/message`,
+              false,
+              [h('span', { class: 'muted' }, ...head)],
+              [md(ctx, item.text)],
+            ),
+          )
+        : h(
+            'div',
+            { class: 'card session-message' },
+            h('div', { class: 'muted' }, ...head),
+            md(ctx, item.text),
+          );
       break;
+    }
     case 'subagent': {
       const a = link(item.title, () => {
         ctx.post({ type: 'openChat', sessionId: item.childId });
@@ -935,6 +1440,14 @@ export function renderItem(ctx: RenderContext, item: ChatItem): HTMLElement {
       el = h('div', { class: 'status-line' }, icon('hubot'), ' Started subagent ', a);
       break;
     }
+    case 'files':
+      el = h(
+        'div',
+        { class: 'message agent sent-files' },
+        item.caption ? md(ctx, item.caption) : null,
+        ...item.files.map((f) => fileCardElement(ctx, item.id, f)),
+      );
+      break;
     case 'notice':
       el = h(
         'div',

@@ -135,13 +135,14 @@ code {
   gap: 6px;
 }
 
+/* A neutral track like the Quota panel's: an opacity on the track would fade the same-colored fill with it, so the
+   bar looked the same at every usage. */
 .usage-bar {
   display: inline-block;
   width: 80px;
   height: 4px;
   border-radius: 2px;
-  background: var(--vscode-progressBar-background);
-  opacity: 0.35;
+  background: color-mix(in srgb, var(--vscode-foreground) 15%, transparent);
   overflow: hidden;
   position: relative;
 }
@@ -208,17 +209,17 @@ code {
   contain-intrinsic-size: none;
 }
 
-/* A group line is a toggle (#118): it expands to show its run's cards. */
-.tool-group {
+/* A foldable group line is a toggle (#118): it expands to show its run's cards. */
+.tool-group[role='button'] {
   cursor: pointer;
 }
 
-.tool-group:hover,
-.tool-group:focus-visible {
+.tool-group[role='button']:hover,
+.tool-group[role='button']:focus-visible {
   color: var(--vscode-foreground);
 }
 
-.tool-group:focus-visible {
+.tool-group[role='button']:focus-visible {
   outline: 1px solid var(--vscode-focusBorder);
   outline-offset: 1px;
 }
@@ -245,6 +246,19 @@ code {
   border-radius: 6px;
   background: var(--vscode-input-background);
   border: 1px solid var(--vscode-input-border, transparent);
+}
+
+/* A generated prompt (#231): collapsed under its name. */
+.prompt-fold > summary {
+  flex-wrap: nowrap;
+}
+
+.prompt-title {
+  min-width: 0;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* A prompt sent into the running turn (#84). */
@@ -411,8 +425,35 @@ code {
   margin-top: 4px;
 }
 
-/* Tool calls blend with the chat: its background, outlined in the theme's panel border (#57). */
-.card.tool {
+/* #164: the fix button ends the title row; the checkbox for Fix Selected starts it. */
+.finding-head > .finding-fix {
+  flex: none;
+  margin-left: auto;
+  align-self: flex-start;
+}
+
+.finding-select {
+  flex: none;
+  margin: 0;
+  align-self: center;
+  accent-color: var(--vscode-checkbox-selectBackground, var(--vscode-focusBorder));
+}
+
+.card.finding.selected {
+  outline: 1px solid var(--vscode-focusBorder);
+  background: var(--vscode-list-inactiveSelectionBackground, var(--vscode-editorWidget-background));
+}
+
+.fix-findings-content {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Tool calls blend with the chat: its background, outlined in the theme's panel border (#57). Answered
+   permission requests look the same (#162). */
+.card.tool,
+.card.permission.answered {
   background: var(--vscode-editor-background);
   border-color: var(
     --vscode-panel-border,
@@ -450,6 +491,46 @@ code {
 .thought {
   color: var(--vscode-descriptionForeground);
   font-style: italic;
+}
+
+/* #293: one line, the latest sentence while thinking; the summary row does not wrap for it. */
+.thought > summary {
+  flex-wrap: nowrap;
+}
+
+.thought-label {
+  min-width: 0;
+  margin-left: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* #293: the editor's own lightbulb color (yellow by default, follows the theme). */
+.thought-bulb {
+  display: inline-block;
+  flex: none;
+  color: var(--vscode-editorLightBulb-foreground, #ddb100);
+}
+
+/* #293: turns around its vertical axis, like a coin, while the agent thinks. */
+.thought-bulb.thinking {
+  animation: thought-spin 1.6s linear infinite;
+}
+
+@keyframes thought-spin {
+  from {
+    transform: rotateY(0deg);
+  }
+  to {
+    transform: rotateY(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thought-bulb.thinking {
+    animation: none;
+  }
 }
 
 .tool-title {
@@ -680,6 +761,63 @@ code {
   word-break: break-all;
 }
 
+/* An answered permission request (#162): one line like a collapsed tool call, the title and the outcome cut off
+   with an ellipsis (both in full on hover; an open card wraps them). The outcome (the agent's option label) takes at
+   most half the line and the title keeps some room, so a long label cannot squeeze it out. A plain row (no details)
+   indents like a summary. */
+.permission.answered > .collapsible:not([open]) > summary,
+.permission-row {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.permission-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 1em;
+}
+
+.permission.answered .request-title {
+  margin-bottom: 0;
+}
+
+.permission.answered > .collapsible:not([open]) > summary .request-title,
+.permission-row .request-title {
+  flex: 0 1 auto;
+  min-width: 3em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.permission.answered > .collapsible:not([open]) > summary .outcome,
+.permission-row .outcome {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.permission.answered > .collapsible[open] > summary .request-title,
+.permission.answered > .collapsible[open] > summary .outcome {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.permission.answered > .collapsible > summary::before,
+.permission.answered > .collapsible > summary > .codicon,
+.permission-row > .codicon {
+  flex-shrink: 0;
+}
+
+.permission.answered .outcome {
+  margin: 0 0 0 auto;
+  padding-left: 8px;
+}
+
 .elicitation-qa > summary .request-title {
   margin-bottom: 0;
 }
@@ -768,9 +906,15 @@ code {
 }
 
 .button:disabled,
-.icon-button:disabled {
+.icon-button:disabled,
+.icon-button[aria-disabled='true'] {
   opacity: 0.5;
   cursor: default;
+}
+
+/* #248 review: a prompt that cannot run in this session (the reason is in the details pane). */
+.suggest-list li.unavailable {
+  opacity: 0.6;
 }
 
 .icon-button {
@@ -1095,6 +1239,19 @@ summary:focus-visible {
   color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground));
 }
 
+.input-measure {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  visibility: hidden;
+  pointer-events: none;
+}
+
 .ghost-typed {
   visibility: hidden;
 }
@@ -1327,4 +1484,180 @@ summary:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+/* File cards (#187): files an agent returned, with Preview, Open, Save As, Reveal and Copy Path. */
+.file-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0;
+  padding: 6px 8px;
+  border: 1px solid var(--vscode-widget-border, var(--vscode-panel-border));
+  border-radius: 4px;
+  background: var(--vscode-editorWidget-background);
+  max-width: 100%;
+}
+
+.file-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.file-card-head > .codicon {
+  margin-top: 2px;
+}
+
+.file-card-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+}
+
+.file-card-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+button.file-card-name {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--vscode-textLink-foreground);
+  font: inherit;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.file-card-name:hover {
+  text-decoration: underline;
+}
+
+.file-card-detail {
+  flex-basis: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.9em;
+}
+
+.file-card-flag {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 0.9em;
+  color: var(--vscode-descriptionForeground);
+}
+
+.file-card-flag-warning {
+  color: var(--vscode-editorWarning-foreground);
+}
+
+.file-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+.file-card-gone .file-card-name {
+  text-decoration: line-through;
+  color: var(--vscode-descriptionForeground);
+}
+
+.file-card > .image-button,
+.file-card > .inline-image {
+  align-self: flex-start;
+}
+
+/* Inline audio (#188): the browser's player, as wide as the card allows up to a fixed width. */
+.file-card > .file-card-audio {
+  width: 100%;
+  max-width: 420px;
+  height: 32px;
+}
+
+/* send_file previews (#241): images, Markdown and text shown inline, large, up to a fixed height. */
+.file-card > .image-button.file-preview-image {
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.inline-image.file-preview-image {
+  max-height: 400px;
+  object-fit: contain;
+}
+
+.file-card > .inline-image.file-preview-image {
+  align-self: center;
+}
+
+.file-preview-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+}
+
+.file-preview {
+  align-self: stretch;
+  min-width: 0;
+}
+
+.file-preview-markdown {
+  padding: 0 4px;
+}
+
+.file-preview-capped.file-preview-markdown {
+  max-height: 400px;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, black calc(100% - 48px), transparent);
+}
+
+.file-preview-html {
+  border: 1px solid var(--vscode-widget-border, transparent);
+  border-radius: 2px;
+}
+
+/* The HTML preview's shadow host (#243): set from outside, so the page's CSS cannot undo the clipping. */
+.html-preview {
+  display: block;
+  position: relative;
+  overflow: hidden;
+  contain: paint;
+}
+
+/* Capped like Markdown. */
+.file-preview-capped.file-preview-html {
+  max-height: 400px;
+  overflow: hidden;
+  mask-image: linear-gradient(to bottom, black calc(100% - 48px), transparent);
+}
+
+.file-preview .code-block {
+  margin: 0;
+}
+
+.file-preview-note {
+  font-size: 0.9em;
+}
+
+.file-preview-more {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--vscode-textLink-foreground);
+  font: inherit;
+  cursor: pointer;
+}
+
+.file-preview-more:hover {
+  text-decoration: underline;
 }

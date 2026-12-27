@@ -1,0 +1,133 @@
+{
+  "protocolVersions": [1],
+  "agentInfo": {
+    "name": "mock-files",
+    "title": "Mock file cards v1",
+    "version": "1.0.0"
+  },
+  "mcp": { "acp": true },
+  "prompt": {
+    "v1": [
+      {
+        "update": {
+          "sessionUpdate": "tool_call",
+          "toolCallId": "call-send",
+          "title": "mcp__sunbeam__send_file",
+          "kind": "other",
+          "status": "in_progress"
+        }
+      },
+      { "callSunbeamToolFromPrompt": true },
+      {
+        "update": {
+          "sessionUpdate": "tool_call_update",
+          "toolCallId": "call-send",
+          "status": "completed"
+        }
+      },
+      {
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": { "type": "text", "text": "Report:\n\n" }
+        }
+      },
+      {
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "resource_link",
+            "uri": "${cwdUri}/files-fixture/report.md",
+            "name": "report.md",
+            "mimeType": "text/markdown"
+          }
+        }
+      },
+      {
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": { "type": "text", "text": "\n\nNotes:\n\n" }
+        }
+      },
+      {
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "resource",
+            "resource": {
+              "uri": "file:///virtual/notes.md",
+              "mimeType": "text/markdown",
+              "text": "# Notes\n"
+            }
+          }
+        }
+      },
+      {
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "resource_link",
+            "uri": "https://example.com/spec.pdf",
+            "name": "spec.pdf"
+          }
+        }
+      },
+      {
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "resource_link",
+            "uri": "${cwdUri}/files-fixture/gone.txt",
+            "name": "gone.txt"
+          }
+        }
+      },
+      {
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "resource_link",
+            "uri": "file://files-host.invalid/share/remote.png",
+            "name": "remote.png"
+          }
+        }
+      },
+      {
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "resource_link",
+            "uri": "${cwdUri}/../sunbeam-209-not-there/away.txt",
+            "name": "away.txt"
+          }
+        }
+      },
+      {
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "resource_link",
+            "uri": "${cwdUri}/files-fixture/recording",
+            "name": "recording",
+            "mimeType": "video/mp4"
+          }
+        }
+      },
+      {
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": {
+            "type": "audio",
+            "mimeType": "audio/wav",
+            "data": "UklGRjQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YRAAAAAAAAAAAAAAAAAAAAAAAAAA"
+          }
+        }
+      },
+      {
+        "update": {
+          "sessionUpdate": "agent_message_chunk",
+          "content": { "type": "text", "text": "\n\nAll files sent." }
+        }
+      }
+    ]
+  }
+}

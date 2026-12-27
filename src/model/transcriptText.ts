@@ -2,8 +2,8 @@
  * `{{transcript}}` (#134): a session's conversation as plain text for a prompt to another agent. Pure.
  */
 import { redactSecrets } from '../acp/redact';
-import { isClearCommand } from './commands';
-import { clearedFrom } from './transcriptSearch';
+import { textWithFileLinks } from './adapters/common';
+import { clearedFrom, isClearCommand } from './commands';
 import { type TranscriptItem } from './types';
 
 /** Characters kept at most; the newest messages are kept. */
@@ -22,9 +22,12 @@ export function transcriptForPrompt(
 ): string {
   const parts: string[] = [];
   for (const t of transcript.slice(clearedFrom(transcript))) {
-    if (t.kind !== 'message' || t.role === 'thought' || !t.text.trim()) continue;
-    if (t.role === 'user' && isClearCommand(t.text)) continue;
-    parts.push(`${t.role === 'user' ? 'User' : 'Agent'}:\n${redactSecrets(t.text.trim())}`);
+    if (t.kind !== 'message' || t.role === 'thought') continue;
+    // Files the agent sent (#187) are kept as links.
+    const text = textWithFileLinks(t.text, t.attachments);
+    if (!text.trim()) continue;
+    if (t.role === 'user' && isClearCommand(text)) continue;
+    parts.push(`${t.role === 'user' ? 'User' : 'Agent'}:\n${redactSecrets(text.trim())}`);
   }
   const full = parts.join('\n\n');
   if (full.length <= limit) return full;

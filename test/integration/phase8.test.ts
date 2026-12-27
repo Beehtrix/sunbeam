@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import * as vscode from 'vscode';
 import { type SunbeamApi } from '../../src/extension';
+import { platformKey } from '../../src/harness/resolve';
 import { type ImportResult } from '../../src/views/ImportSessions';
 import { type InfoElement } from '../../src/views/InfoTreeProvider';
 import { ScriptedBroker, waitFor } from '../support/fakes';
@@ -48,6 +50,7 @@ suite('Phase 8: reconnect and hardening (integration)', function () {
         harness('mock-load', 'reconnect-load'),
         harness('mock-none', 'reconnect-none'),
         harness('mock-crash-mid', 'crash-mid-turn'),
+        harness('mock-stop', 'stop-mid-turn'),
         harness('mock-stream', 'stream'),
         harness('mock-no-rollout', 'reconnect-no-rollout'),
       ],
@@ -131,16 +134,28 @@ suite('Phase 8: reconnect and hardening (integration)', function () {
     assert.match(chatText(none.id), /Earlier history from local cache/);
     assert.match(chatText(none.id), /live answer/);
 
-    // The Session Info panel shows a warning row instead of git sections for the missing folder.
+    // Session Info flags the missing folder on its Working Directory row, without a branch row (#203).
     await api.sessionsPanel.select(missing.id);
     await waitFor(() => api.selection.sessionId === missing.id, 3000, 'selected');
     const top = await api.infoPanel.provider.getChildren();
-    const warning = top.find(
-      (e): e is Extract<InfoElement, { type: 'warning' }> => e.type === 'warning',
+    const environment = top.find(
+      (e): e is Extract<InfoElement, { type: 'section' }> =>
+        e.type === 'section' && e.section === 'environment',
     );
-    assert.ok(warning, 'warning row');
-    assert.match(warning.message, /Working directory not found/);
-    assert.ok(!top.some((e) => e.type === 'section' && e.section === 'branch'));
+    assert.ok(environment, 'Environment section');
+    const envRows = await api.infoPanel.provider.getChildren(environment);
+    assert.deepEqual(
+      envRows.map((e) => e.type),
+      ['directory', 'lastTurn'],
+      'the working directory, no branch row; the cached last turn (#114)',
+    );
+    const cwdItem = await api.infoPanel.provider.getTreeItem(envRows[0]!);
+    assert.equal(cwdItem.description, 'not found');
+    assert.match(cwdItem.tooltip as string, /Working Directory not found/);
+    assert.equal(
+      cwdItem.iconPath instanceof vscode.ThemeIcon ? cwdItem.iconPath.id : undefined,
+      'warning',
+    );
   });
 
   test('crash mid-turn: banner, cancelled card, Reconnect from the chat', async () => {
@@ -170,6 +185,65 @@ suite('Phase 8: reconnect and hardening (integration)', function () {
     await waitFor(() => rendered(s.id)?.banner === '', 10_000, 'banner gone');
     assert.equal(rendered(s.id)?.composerEnabled, true);
   });
+
+  for (const v2 of [false, true])
+    test(`#303 v${v2 ? 2 : 1}: archiving mid-turn ends the turn as cancelled, with no error toast`, async () => {
+      await config().update(
+        'experimental.protocolV2',
+        v2 || undefined,
+        vscode.ConfigurationTarget.Global,
+      );
+      try {
+        const toasts: string[] = [];
+        api.errors.setShow((m) => toasts.push(m));
+        const s = await api.sessions.startSession('mock-stop', workspace);
+        assert.equal(api.store.getSession(s.id)?.protocolVersion, v2 ? 2 : 1);
+        api.chat.open(s.id);
+        await waitFor(() => rendered(s.id) !== undefined, 10_000, 'chat rendered');
+        // Sent as the chat's composer sends it: a failure would reach the error toast.
+        const sent = api.chat.testReceive(s.id, { type: 'send', text: 'build', attachmentIds: [] });
+        await waitFor(
+          () => api.store.get(s.id)?.toolCalls.get('call-build')?.status === 'in_progress',
+          10_000,
+          'tool call running',
+        );
+        assert.equal(api.store.get(s.id)?.state, 'running');
+        prompter.reset();
+        await vscode.commands.executeCommand('sunbeam.archiveSession', s.id);
+        assert.match(prompter.confirms[0]?.detail ?? '', /still working/, 'confirmed first');
+        await sent;
+        const node = api.store.getSession(s.id)!;
+        assert.equal(node.record.archived, true);
+        assert.equal(node.connected, false);
+        assert.equal(node.issue, undefined, 'not a crash');
+        assert.equal(node.toolCalls.get('call-build')?.status, 'cancelled');
+        const ends = node.transcript.filter((t) => t.kind === 'turnEnd');
+        assert.deepEqual(
+          ends.map((t) => t.stopReason),
+          ['cancelled'],
+        );
+        await waitFor(
+          () => (rendered(s.id)?.items ?? []).some((i) => i.kind === 'turnEnd'),
+          10_000,
+          'cancelled turn end rendered',
+        );
+        await waitFor(
+          () => !(rendered(s.id)?.toolGroups ?? []).some((g) => g.running),
+          10_000,
+          'no tool line still running',
+        );
+        assert.notEqual(api.store.get(s.id)?.state, 'running');
+        // Give a stray rejection time to surface as a toast.
+        await new Promise((res) => setTimeout(res, 300));
+        assert.deepEqual(toasts, []);
+      } finally {
+        await config().update(
+          'experimental.protocolV2',
+          undefined,
+          vscode.ConfigurationTarget.Global,
+        );
+      }
+    });
 
   test('Import Sessions from Harness… adds a listed session and reconnects it', async () => {
     prompter.reset();
@@ -283,5 +357,222 @@ suite('Phase 8: reconnect and hardening (integration)', function () {
       10_000,
       'archived',
     );
+  });
+
+  test('#182: startup reconnect uses cached registry while network fetch is pending and bounds cold waits', async () => {
+    const platform = platformKey(process.platform, process.arch);
+    assert.ok(platform, 'supported test platform');
+
+    // Close any earlier sessions so this test only observes its own reconnect outcomes.
+    for (const s of api.store.topLevel()) {
+      if (s.connected) await api.sessions.close(s.id);
+      if (!s.record.archived) await api.sessions.setArchived(s.id, true);
+    }
+
+    // Pre-install a registry `binary` agent that runs the mock ACP agent (no real network download).
+    const storageDir = api.registry.storageDir;
+    const agentDir = path.join(storageDir, 'agents', 'reg-mock', '1.0.0');
+    const runner = process.platform === 'win32' ? 'run-mock.cmd' : 'run-mock.sh';
+    await fs.mkdir(agentDir, { recursive: true });
+    await fs.writeFile(
+      path.join(agentDir, runner),
+      process.platform === 'win32' ? '@echo off\r\n%*\r\n' : '#!/bin/sh\nexec "$@"\n',
+      'utf8',
+    );
+    if (process.platform !== 'win32') await fs.chmod(path.join(agentDir, runner), 0o755);
+    await fs.writeFile(path.join(agentDir, '.installed'), new Date().toISOString(), 'utf8');
+
+    const launch = mockLaunch('reconnect-resume');
+    const registryJson = JSON.stringify({
+      version: '1.0.0',
+      agents: [
+        {
+          id: 'reg-mock',
+          name: 'Registry Mock',
+          version: '1.0.0',
+          distribution: {
+            binary: {
+              [platform]: {
+                archive: 'https://example.invalid/reg-mock.tar.gz',
+                cmd: `./${runner}`,
+                args: [launch.command, ...launch.args],
+                env: launch.env,
+              },
+            },
+          },
+        },
+      ],
+    });
+
+    // Local HTTP server serving the registry JSON with controllable response modes.
+    let mode: 'ok' | 'hold' | 'error' | 'delay' = 'ok';
+    const held: http.ServerResponse[] = [];
+    let requests = 0;
+    const server = http.createServer((_req, res) => {
+      requests++;
+      if (mode === 'hold') {
+        held.push(res);
+        return;
+      }
+      if (mode === 'error') {
+        res.writeHead(503);
+        res.end('unavailable');
+        return;
+      }
+      if (mode === 'delay') {
+        setTimeout(() => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(registryJson);
+        }, 80);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(registryJson);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    const urlV1 = `http://127.0.0.1:${port}/v1/registry.json`;
+    const urlV2 = `http://127.0.0.1:${port}/v2/registry.json`;
+
+    const savedHarnesses = config().inspect<unknown[]>('harnesses')?.globalValue;
+    const regFile = path.join(storageDir, 'registry.json');
+    const metaFile = path.join(storageDir, 'registry.meta.json');
+    const releaseHeld = () => {
+      for (const res of held.splice(0)) {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(registryJson);
+        }
+      }
+    };
+
+    try {
+      await config().update('registryUrl', urlV1, vscode.ConfigurationTarget.Global);
+      await config().update(
+        'harnesses',
+        [...(savedHarnesses ?? []), { id: 'reg-mock', registryId: 'reg-mock' }],
+        vscode.ConfigurationTarget.Global,
+      );
+      await config().update('reconnectOnStartup', true, vscode.ConfigurationTarget.Global);
+      await api.registry.refresh(true);
+      await waitFor(() => !!api.registry.get('reg-mock')?.install, 5000, 'reg-mock resolved');
+
+      const regSession = await api.sessions.startSession('reg-mock', workspace);
+      const customSession = await api.sessions.startSession('mock-resume', workspace);
+      await api.sessions.prompt(regSession.id, 'hi registry');
+      await api.sessions.prompt(customSession.id, 'hi custom');
+
+      // 1. Stale on-disk cache for the same URL + pending network fetch: reconnect uses the cache at once
+      //    without warning while the HTTP request is still unanswered.
+      await fs.writeFile(regFile, registryJson, 'utf8');
+      await fs.writeFile(metaFile, JSON.stringify({ url: urlV1, fetchedAt: 0 }), 'utf8');
+      requests = 0;
+      mode = 'hold';
+      const reloadCached = await api.simulateReload({ resetRegistry: true });
+      const cachedOutcomes = await reloadCached.reconnected;
+      assert.deepEqual(cachedOutcomes, ['resumed', 'resumed'], 'no failed reconnects or warning');
+      assert.equal(api.store.getSession(regSession.id)?.connected, true);
+      assert.equal(api.store.getSession(customSession.id)?.connected, true);
+      await waitFor(
+        () => held.length === 1,
+        5000,
+        'network fetch reached server and is still pending',
+      );
+      assert.equal(held.length, 1, 'reconnected while network fetch was still pending');
+      releaseHeld();
+      await reloadCached.registryRefreshed;
+      assert.equal(
+        api.registry.registryStatus?.fromCache,
+        false,
+        'background fetch updated registry',
+      );
+
+      // 2. Cold start (no cache) + hanging fetch at concurrency 1: non-registry session reconnects without
+      //    waiting for the registry (no slot held), and the registry session waits once up to the bound (not
+      //    doubled inside `connect`) before failing with the existing unavailable message.
+      await fs.rm(regFile, { force: true });
+      await fs.rm(metaFile, { force: true });
+      await config().update('reconnectConcurrency', 1, vscode.ConfigurationTarget.Global);
+      api.registry.setWaitTimeoutForTests(450);
+      mode = 'hold';
+      const reloadCold = await api.simulateReload({ resetRegistry: true });
+      const startedCold = Date.now();
+      await waitFor(
+        () => api.store.getSession(customSession.id)?.connected === true,
+        5000,
+        'custom session reconnected immediately',
+      );
+      assert.equal(
+        api.store.getSession(regSession.id)?.issue?.kind,
+        'reconnecting',
+        'custom session finished while registry session was still waiting on the registry',
+      );
+      const coldOutcomes = await reloadCold.reconnected;
+      const coldElapsed = Date.now() - startedCold;
+      assert.ok(coldElapsed >= 350, `registry session waited for the bound (${coldElapsed}ms)`);
+      assert.ok(coldElapsed < 800, `registry session waited once, not twice (${coldElapsed}ms)`);
+      assert.equal(coldOutcomes.filter((o) => o === 'resumed').length, 1);
+      assert.equal(coldOutcomes.filter((o) => o === 'failed').length, 1);
+      const regIssue = api.store.getSession(regSession.id)?.issue;
+      assert.equal(regIssue?.kind, 'failed');
+      assert.match(
+        regIssue.message,
+        /The ACP Registry is not available yet \(offline and no cached copy\)\./,
+      );
+      releaseHeld();
+      await reloadCold.registryRefreshed;
+      await config().update('reconnectConcurrency', undefined, vscode.ConfigurationTarget.Global);
+
+      // 3. Changed registryUrl: stale cache from urlV1 is ignored; waits (bounded) for urlV2 and succeeds.
+      api.registry.setWaitTimeoutForTests(3000);
+      mode = 'delay';
+      const beforeConfigChange = requests;
+      await config().update('registryUrl', urlV2, vscode.ConfigurationTarget.Global);
+      // Let the config-change refresh settle, then overwrite the cache back to urlV1 to simulate a cold start
+      // after a URL change.
+      await waitFor(() => requests > beforeConfigChange, 5000, 'urlV2 config refresh');
+      await api.registry.refresh();
+      await fs.writeFile(regFile, registryJson, 'utf8');
+      await fs.writeFile(metaFile, JSON.stringify({ url: urlV1, fetchedAt: Date.now() }), 'utf8');
+      const beforeUrlV2 = requests;
+      const reloadNewUrl = await api.simulateReload({ resetRegistry: true });
+      const newUrlOutcomes = await reloadNewUrl.reconnected;
+      assert.deepEqual(newUrlOutcomes, ['resumed', 'resumed']);
+      assert.ok(requests > beforeUrlV2, 'fetched the new URL instead of reusing urlV1 cache');
+      await reloadNewUrl.registryRefreshed;
+
+      // 4. Offline (no cache, immediate HTTP error): fails promptly with the existing message.
+      await fs.rm(regFile, { force: true });
+      await fs.rm(metaFile, { force: true });
+      mode = 'error';
+      const reloadOffline = await api.simulateReload({ resetRegistry: true });
+      const offlineOutcomes = await reloadOffline.reconnected;
+      assert.equal(offlineOutcomes.filter((o) => o === 'failed').length, 1);
+      const offlineIssue = api.store.getSession(regSession.id)?.issue;
+      assert.equal(offlineIssue?.kind, 'failed');
+      assert.match(
+        offlineIssue.message,
+        /The ACP Registry is not available yet \(offline and no cached copy\)\./,
+      );
+      await reloadOffline.registryRefreshed;
+    } finally {
+      releaseHeld();
+      api.registry.setWaitTimeoutForTests(undefined);
+      for (const s of api.store.topLevel()) {
+        if (s.connected) await api.sessions.close(s.id);
+        if (!s.record.archived) await api.sessions.setArchived(s.id, true);
+      }
+      await config().update('reconnectConcurrency', undefined, vscode.ConfigurationTarget.Global);
+      await config().update('harnesses', savedHarnesses, vscode.ConfigurationTarget.Global);
+      await config().update('registryUrl', undefined, vscode.ConfigurationTarget.Global);
+      await fs.rm(regFile, { force: true });
+      await fs.rm(metaFile, { force: true });
+      await fs.rm(agentDir, { recursive: true, force: true });
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    }
   });
 });

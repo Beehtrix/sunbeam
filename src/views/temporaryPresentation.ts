@@ -76,7 +76,10 @@ function cost(session: SessionLive, info: TemporaryInfo, locale?: string): strin
   return c ? formatCost(c, locale) : '—';
 }
 
-/** `for Fix login · 2m · $0.04` (the time so far while it runs; `—` when the cost is unknown). */
+/**
+ * `for Fix login · 2m · $0.04` (`running` instead of the time while it runs, since the row isn't refreshed as the
+ * time passes (#139); `—` when the cost is unknown).
+ */
 export function temporaryDescription(
   store: SessionStore,
   session: SessionLive,
@@ -86,7 +89,10 @@ export function temporaryDescription(
   const info = temporaryOf(session.record);
   if (!info) return '';
   const end = info.finishedAt ? Date.parse(info.finishedAt) : now.getTime();
-  const duration = formatDuration(end - Date.parse(session.record.createdAt));
+  const duration =
+    info.state === 'running'
+      ? 'running'
+      : formatDuration(end - Date.parse(session.record.createdAt));
   return `for ${originTitle(store, info)} · ${duration} · ${cost(session, info, locale)}`;
 }
 
@@ -137,18 +143,32 @@ const TARGET_SEPARATOR = '\u0000';
 
 /**
  * Run With… (#134): one row per harness (its defaults) and one per start preset, harness by harness; the original
- * session's harness first.
+ * session's harness first. #237: `preferred` targets (the review presets) come first, in their order.
  */
 export function runTargetItems(
   harnesses: readonly RunTargetHarness[],
   currentHarnessId: string | undefined,
+  preferred: readonly { harness: string; preset?: string | undefined }[] = [],
 ): PickItem[] {
+  const first: PickItem[] = preferred.flatMap((ref) => {
+    const h = harnesses.find((x) => x.id === ref.harness);
+    const p = ref.preset === undefined ? undefined : h?.presets.find((x) => x.id === ref.preset);
+    if (!h || (ref.preset !== undefined && !p)) return [];
+    return [
+      {
+        label: `$(checklist) ${h.name} · ${p ? p.label : 'defaults'}`,
+        description: 'review preset',
+        ...(h.launchError ? { detail: `⚠ ${h.launchError}` } : {}),
+        value: p ? `${h.id}${TARGET_SEPARATOR}${p.id}` : h.id,
+      },
+    ];
+  });
   const sorted = [...harnesses].sort(
     (a, b) =>
       Number(b.id === currentHarnessId) - Number(a.id === currentHarnessId) ||
       a.name.localeCompare(b.name),
   );
-  const items: PickItem[] = [];
+  const items: PickItem[] = [...first];
   for (const h of sorted) {
     if (items.length) items.push({ label: '', separator: true });
     items.push({
